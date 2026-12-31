@@ -115,3 +115,65 @@ struct InputSample {
         return event > previous ? event : nil
     }
 }
+
+// Persist just the cutoff in minutes. An invalid preference falls back to a day.
+struct CloseThreshold: Equatable {
+    enum Unit: String, CaseIterable {
+        case minutes, hours, days
+        var multiplier: Int {
+            switch self {
+            case .minutes: return 1
+            case .hours: return 60
+            case .days: return 1440
+            }
+        }
+    }
+
+    static let defaultMinutes = 24 * 60
+    static let presets = [15, 60, 240, 720, defaultMinutes, 2880, 10080]
+    static let range = 1...(365 * 1440)
+    let minutes: Int
+
+    init(minutes: Int) {
+        self.minutes = Self.range.contains(minutes) ? minutes : Self.defaultMinutes
+    }
+
+    init?(amount: String, unit: Unit) {
+        guard let value = Int(amount.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value > 0, value <= Self.range.upperBound / unit.multiplier else { return nil }
+        minutes = value * unit.multiplier
+    }
+
+    var unit: Unit {
+        if minutes > 2880 && minutes.isMultiple(of: 1440) { return .days }
+        return minutes.isMultiple(of: 60) ? .hours : .minutes
+    }
+    var amount: Int { minutes / unit.multiplier }
+    var label: String {
+        let plural = unit.rawValue
+        return "\(amount) \(amount == 1 ? String(plural.dropLast()) : plural)"
+    }
+
+    func includes(_ entry: Entry, at now: Date) -> Bool {
+        entry.scope == .windows && entry.canDismiss && entry.activity.idle(at: now) > Double(minutes * 60)
+    }
+}
+
+// Freeze both the cutoff and the exact set shown. A later refresh cannot
+// silently add newly eligible windows to a confirmation already in progress.
+struct CloseReview: Identifiable {
+    let id = UUID()
+    let threshold: CloseThreshold
+    let date: Date
+    let candidates: [Entry]
+
+    init(visible: [Entry], threshold: CloseThreshold, date: Date) {
+        self.threshold = threshold
+        self.date = date
+        candidates = visible.filter { threshold.includes($0, at: date) }
+    }
+
+    func selected(_ ids: Set<UUID>) -> [Entry] {
+        candidates.filter { ids.contains($0.id) }
+    }
+}

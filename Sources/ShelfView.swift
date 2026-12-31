@@ -7,6 +7,9 @@ struct ShelfView: View {
     @State private var idle: IdleFilter = .all
     @State private var oldestFirst = true
     @State private var confirming: Entry?
+    @AppStorage("closeAfterMinutes") private var closeAfterMinutes = CloseThreshold.defaultMinutes
+    @State private var review: CloseReview?
+    @State private var customizing = false
     @FocusState private var searching: Bool
 
     private var rows: [Entry] {
@@ -17,6 +20,7 @@ struct ShelfView: View {
         return Entry.ordered(filtered, oldestFirst: oldestFirst)
     }
 
+    private var threshold: CloseThreshold { CloseThreshold(minutes: closeAfterMinutes) }
     private var needsAccess: Bool { !monitor.trusted && scope == .windows }
 
     var body: some View {
@@ -27,7 +31,7 @@ struct ShelfView: View {
             if needsAccess {
                 permission
             } else {
-                header(count: items.count)
+                header(items)
                 Divider()
                 if items.isEmpty {
                     empty
@@ -50,6 +54,17 @@ struct ShelfView: View {
             footer
         }
         .frame(minWidth: 650, minHeight: 390)
+        .sheet(item: $review) { snapshot in
+            CloseReviewView(review: snapshot) { selection in
+                monitor.close(snapshot, selected: selection)
+            }
+        }
+        .sheet(isPresented: $customizing) {
+            ThresholdEditor(current: threshold) { closeAfterMinutes = $0.minutes }
+        }
+        .onChange(of: monitor.trusted) {
+            if !monitor.trusted { review = nil }
+        }
         .alert(confirming?.scope == .apps ? "Quit \(confirming?.appName ?? "app")?" : "Close this window?",
                isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                presenting: confirming) { item in
@@ -98,11 +113,15 @@ struct ShelfView: View {
         .onChange(of: scope) { query = "" }
     }
 
-    private func header(count: Int) -> some View {
-        HStack(spacing: 8) {
+    private func header(_ items: [Entry]) -> some View {
+        let count = items.count
+        return HStack(spacing: 8) {
             Text("\(count) \(count == 1 ? (scope == .windows ? "window" : "app") : scope.rawValue.lowercased())")
                 .fontWeight(.medium)
-            Spacer()
+            if scope == .windows {
+                closeMenu(items).padding(.leading, 6)
+            }
+            Spacer(minLength: 0)
             Picker("Idle for", selection: $idle) {
                 ForEach(IdleFilter.allCases) { option in
                     Text(option == .all ? option.rawValue : "\(option.rawValue)+").tag(option)
@@ -120,6 +139,34 @@ struct ShelfView: View {
         }
         .font(.callout).foregroundStyle(.secondary)
         .padding(.horizontal, 20).frame(height: 40)
+    }
+
+    private func closeMenu(_ items: [Entry]) -> some View {
+        let eligible = items.filter { threshold.includes($0, at: monitor.now) }.count
+        let label = eligible == 1 ? "Review 1 window…" : "Review \(eligible) windows…"
+        return Menu {
+            Button(eligible == 0 ? "No matching windows" : label) {
+                review = CloseReview(visible: items, threshold: threshold, date: monitor.now)
+            }
+            .disabled(eligible == 0)
+            Divider()
+            Section("Idle longer than") {
+                Picker("Idle longer than", selection: $closeAfterMinutes) {
+                    ForEach(CloseThreshold.presets, id: \.self) { minutes in
+                        Text(CloseThreshold(minutes: minutes).label).tag(minutes)
+                    }
+                    if !CloseThreshold.presets.contains(threshold.minutes) {
+                        Text(threshold.label).tag(threshold.minutes)
+                    }
+                }.pickerStyle(.inline).labelsHidden()
+                Button("Custom…") { customizing = true }
+            }
+        } label: {
+            Text("Close older than \(threshold.label)")
+        }
+        .fixedSize()
+        .disabled(monitor.acting)
+        .help("Review closable windows in this list or change the idle time")
     }
 
     private var permission: some View {
@@ -226,5 +273,104 @@ private struct AppIcon: View {
         }
         .frame(width: 36, height: 36).accessibilityHidden(true)
         .onAppear { if let url { icon = NSWorkspace.shared.icon(forFile: url.path) } }
+    }
+}
+
+private struct ThresholdEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var amount: String
+    @State private var unit: CloseThreshold.Unit
+    let save: (CloseThreshold) -> Void
+
+    init(current: CloseThreshold, save: @escaping (CloseThreshold) -> Void) {
+        _amount = State(initialValue: String(current.amount))
+        _unit = State(initialValue: current.unit)
+        self.save = save
+    }
+
+    var body: some View {
+        let value = CloseThreshold(amount: amount, unit: unit)
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Close older than").font(.headline)
+            HStack {
+                TextField("Amount", text: $amount)
+                    .textFieldStyle(.roundedBorder).frame(width: 110)
+                Picker("Unit", selection: $unit) {
+                    ForEach(CloseThreshold.Unit.allCases, id: \.self) { unit in
+                        Text(unit.rawValue).tag(unit)
+                    }
+                }.labelsHidden()
+            }
+            Text("Enter a whole number from 1 minute to 365 days. Changing this setting won’t close any windows.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    if let value { save(value); dismiss() }
+                }
+                .disabled(value == nil).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24).frame(width: 350)
+    }
+}
+
+struct CloseReviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    let review: CloseReview
+    let close: (Set<UUID>) -> Void
+    @State private var selected: Set<UUID>
+
+    init(review: CloseReview, close: @escaping (Set<UUID>) -> Void) {
+        self.review = review
+        self.close = close
+        _selected = State(initialValue: Set(review.candidates.map(\.id)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Close windows idle longer than \(review.threshold.label)?").font(.title3.bold())
+            Text("Uncheck windows you want to keep. Closing a browser window can close all its tabs. Apps may ask you to save changes.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(review.candidates) { entry in
+                        Toggle(isOn: Binding(get: { selected.contains(entry.id) }, set: { checked in
+                            if checked { selected.insert(entry.id) } else { selected.remove(entry.id) }
+                        })) {
+                            HStack(spacing: 10) {
+                                AppIcon(url: entry.appURL)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.title).lineLimit(1).truncationMode(.middle).help(entry.title)
+                                    Text(entry.subtitle).font(.callout).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(entry.activity.label(at: review.date))
+                                    .foregroundStyle(.secondary).fixedSize().help(entry.activity.detail)
+                            }
+                        }
+                        .toggleStyle(.checkbox).padding(.horizontal, 12).frame(height: 54)
+                        Divider()
+                    }
+                }
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .frame(height: min(280, CGFloat(review.candidates.count) * 55))
+            HStack {
+                let all = selected.count == review.candidates.count
+                Button(all ? "Deselect All" : "Select All") {
+                    selected = all ? [] : Set(review.candidates.map(\.id))
+                }.buttonStyle(.link)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(selected.count == 1 ? "Close 1 Window" : "Close \(selected.count) Windows", role: .destructive) {
+                    dismiss()
+                    close(selected)
+                }
+                .disabled(selected.isEmpty)
+            }
+        }
+        .padding(22).frame(width: 540)
     }
 }

@@ -41,6 +41,35 @@ enum ActivityTests {
         precondition(Entry.ordered([unknown, recent], oldestFirst: false) == [recent, unknown])
         precondition(Entry.ordered([unknown, item("A", app.activity)], oldestFirst: true).first?.title == "A")
 
+        let day = CloseThreshold(minutes: CloseThreshold.defaultMinutes)
+        precondition(day.label == "24 hours" && day.minutes == 1440)
+        precondition(CloseThreshold(minutes: -1) == day)
+        precondition(CloseThreshold(minutes: 1).label == "1 minute")
+        precondition(CloseThreshold(minutes: 10080).label == "7 days")
+        precondition(CloseThreshold(amount: " 24 ", unit: .hours) == day)
+        precondition(CloseThreshold(amount: "1", unit: .days) == day)
+        precondition(CloseThreshold(amount: "90", unit: .minutes)?.minutes == 90)
+        precondition(CloseThreshold(amount: "0", unit: .minutes) == nil)
+        precondition(CloseThreshold(amount: "-4", unit: .hours) == nil)
+        precondition(CloseThreshold(amount: "0.2", unit: .hours) == nil)
+        precondition(CloseThreshold(amount: "999999999999999999", unit: .days) == nil)
+        precondition(CloseThreshold(amount: "365", unit: .days)?.minutes == 525600)
+        precondition(CloseThreshold(amount: "366", unit: .days) == nil)
+        precondition(!day.includes(unknown, at: start.addingTimeInterval(86400)))
+        precondition(day.includes(unknown, at: start.addingTimeInterval(86401)))
+        let disabled = Entry(id: UUID(), owner: UUID(), appName: "Notes", appURL: nil,
+                             windowTitle: "Sheet", minimized: false, windowCount: nil,
+                             canDismiss: false, activity: unknown.activity)
+        let old = item("Also old", unknown.activity)
+        let visible = [app, unknown, recent, disabled, old]
+        let review = CloseReview(visible: visible, threshold: day, date: now)
+        precondition(review.candidates == [unknown, old])
+        precondition(review.selected([app.id, recent.id, old.id]) == [old])
+        precondition(review.selected([]).isEmpty)
+        let search = visible.filter { $0.matches("untitled") }
+        precondition(CloseReview(visible: search, threshold: day, date: now).candidates == [unknown])
+        print("PASS  Close cutoff, custom units, selection, filtered scope, eligibility and strict boundary")
+
         var input = InputSample(start: start)
         func sample(_ interval: Double, _ seconds: Double) -> Date? {
             input.consume(at: start.addingTimeInterval(interval), secondsSinceInput: seconds)

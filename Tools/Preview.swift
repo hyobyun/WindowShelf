@@ -14,8 +14,8 @@ enum Preview {
             ("Safari", "National Park Service", 2700, true, "/Applications/Safari.app"),
             ("TextEdit", "Meeting notes.txt", 30, true, "/System/Applications/TextEdit.app")
         ]
-        for (name, trusted, dark) in [("windows", true, false), ("dark", true, true), ("onboarding", false, false)] {
-            let monitor = Monitor()
+        for (name, trusted, dark) in [("windows", true, false), ("dark", true, true), ("onboarding", false, false), ("review", true, false)] {
+            let monitor = Monitor(started: Date().addingTimeInterval(-4 * 86400))
             let entries = sample.map { app, title, seconds, used, path in
                 let date = monitor.now.addingTimeInterval(TimeInterval(-seconds))
                 var activity = Activity(firstSeen: date)
@@ -25,9 +25,12 @@ enum Preview {
                              canDismiss: true, activity: activity)
             }
             monitor.preview(entries, trusted: trusted)
-            let host = NSHostingView(rootView: ShelfView(monitor: monitor)
-                .background(Color(nsColor: .windowBackgroundColor)))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
+            let review = CloseReview(visible: entries, threshold: CloseThreshold(minutes: 1440), date: monitor.now)
+            let content = name == "review" ? AnyView(CloseReviewView(review: review) { _ in })
+                                           : AnyView(ShelfView(monitor: monitor))
+            let host = NSHostingView(rootView: content.background(Color(nsColor: .windowBackgroundColor)))
+            let size = name == "review" ? host.fittingSize : NSSize(width: 760, height: 520)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.titled], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             window.contentView = host

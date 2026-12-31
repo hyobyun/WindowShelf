@@ -98,6 +98,19 @@ final class Inventory<Window: WindowHandle> {
         return display ? apps.values.flatMap { $0.entries() } : nil
     }
 
+    func closeReviewed(_ entry: Entry, threshold: CloseThreshold, at date: Date, trusted: Bool) -> Bool {
+        guard trusted, threshold.includes(entry, at: date),
+              let owner = apps.values.first(where: { $0.id == entry.owner }),
+              owner.hasWindowList, !owner.app.isTerminated,
+              let (window, current) = owner.windows.first(where: { $0.value.id == entry.id }),
+              current.activity == entry.activity else { return false }
+        if owner.app.isActive, Window.focusedWindow(of: owner.app.processIdentifier) == window {
+            return false
+        }
+        // The normal close path re-reads membership, title and close button.
+        return perform(.dismiss, on: entry, trusted: trusted).error == nil
+    }
+
     func perform(_ action: ShelfAction, on entry: Entry, trusted: Bool) -> ActionResult {
         let stale = ActionResult(error: "This item is no longer available. The list will refresh.")
         guard let owner = apps.values.first(where: { $0.id == entry.owner }),
@@ -137,7 +150,10 @@ final class Monitor: ObservableObject {
     @Published private(set) var now = Date()
     @Published var error: String?
 
-    let started = Date()
+    let started: Date
+
+    init(started: Date = Date()) { self.started = started }
+
     private let queue = DispatchQueue(label: "WindowShelf.activity", qos: .utility)
     private let inventory = Inventory<LiveWindow>()
     private var input = InputSample(start: Date())
@@ -184,7 +200,7 @@ final class Monitor: ObservableObject {
         guard !busy else { return }
         let date = Date()
         let display = window?.isVisible == true && window?.isMiniaturized == false
-        if display { now = date }
+        if display && (pending || date.timeIntervalSince(now) >= 5) { now = date }
 
         let allowed = AXIsProcessTrusted()
         if allowed != trusted {
@@ -217,6 +233,34 @@ final class Monitor: ObservableObject {
                 self.busy = false
                 self.refreshing = false
                 if self.pending { self.tick() }
+            }
+        }
+    }
+
+    func close(_ review: CloseReview, selected: Set<UUID>) {
+        let targets = review.selected(selected)
+        guard !acting, !targets.isEmpty else { return }
+        acting = true
+        closeNext(targets[...], threshold: review.threshold, skipped: 0)
+    }
+
+    // Return to the main run loop between requests. This lets activity samples
+    // and permission changes reach the worker in the middle of a long batch.
+    private func closeNext(_ targets: ArraySlice<Entry>, threshold: CloseThreshold, skipped: Int) {
+        guard let entry = targets.first else {
+            acting = false
+            if skipped > 0 {
+                let count = skipped == 1 ? "1 window" : "\(skipped) windows"
+                error = "Skipped \(count). Some windows changed, became active, or could no longer be closed."
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self.refresh() }
+            return
+        }
+        queue.async { [inventory] in
+            let accepted = inventory.closeReviewed(entry, threshold: threshold, at: Date(),
+                                                   trusted: AXIsProcessTrusted())
+            DispatchQueue.main.async {
+                self.closeNext(targets.dropFirst(), threshold: threshold, skipped: skipped + (accepted ? 0 : 1))
             }
         }
     }

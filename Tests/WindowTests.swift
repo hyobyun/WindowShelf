@@ -79,10 +79,49 @@ enum WindowTests {
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, stale targets and exact close")
-                NSApp.terminate(nil)
+                testBatch()
             }
         }
         application.run()
+    }
+
+    @MainActor private static func testBatch() {
+        let one = makeWindow(), two = makeWindow(), keep = makeWindow(), used = makeWindow()
+        let changed = makeWindow(), gone = makeWindow()
+        let windows = [one, two, keep, used, changed, gone]
+        for (index, fixture) in windows.enumerated() { fixture.window.title = "Fixture \(index)" }
+        TestWindow.fixtures = windows
+        let inventory = Inventory<TestWindow>()
+        let now = Date()
+        let app = NSRunningApplication.current
+        let entries = inventory.scan([app], at: now.addingTimeInterval(-90000), trusted: true, display: true)!
+        let day = CloseThreshold(minutes: 1440)
+        let review = CloseReview(visible: entries, threshold: day, date: now)
+        precondition(review.candidates.count == 6)
+        func attempt(_ entry: Entry, trusted: Bool = true) -> Bool {
+            inventory.closeReviewed(entry, threshold: day, at: now, trusted: trusted)
+        }
+        precondition(!attempt(entries.first { $0.scope == .apps }!))
+        precondition(!attempt(review.candidates.first!, trusted: false))
+        let newer = makeWindow()
+        TestWindow.fixtures?.append(newer)
+        changed.window.title = "Renamed during review"
+        TestWindow.focused = used
+        inventory.record(app, event: now.addingTimeInterval(-1), trusted: true)
+        TestWindow.focused = nil
+        gone.window.close()
+        let selection = Set(review.candidates.filter { $0.title != keep.title }.map(\.id))
+        let sent = review.selected(selection).filter { attempt($0) }
+        precondition(Set(sent.map(\.title)) == [one.title, two.title])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            precondition(!one.window.isVisible && !two.window.isVisible)
+            for kept in [keep, used, changed, newer] {
+                precondition(kept.window.isVisible)
+                kept.window.close()
+            }
+            print("PASS  Bulk close requests for two windows, skipping used, renamed, gone, new and deselected windows")
+            NSApp.terminate(nil)
+        }
     }
 
     @MainActor private static func makeWindow() -> TestWindow {
