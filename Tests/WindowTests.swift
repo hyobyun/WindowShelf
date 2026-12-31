@@ -64,11 +64,12 @@ enum WindowTests {
             let renamed = scan().first { $0.title == "Changed" }!
             precondition(ids.contains(renamed.id))
             precondition(renamed.activity.lastUsed == use)
+            // The earlier title still means the same window, not its namesake.
             let previous = windows.first { $0.id == renamed.id }!
-            precondition(monitor.perform(.dismiss, on: previous, trusted: true).error != nil)
-            precondition(monitor.perform(.dismiss, on: renamed, trusted: false).error != nil)
+            precondition(previous.title == "Duplicate")
+            precondition(monitor.perform(.dismiss, on: previous, trusted: false).error != nil)
             precondition(scan().count == 3)
-            precondition(monitor.perform(.dismiss, on: renamed, trusted: true).error == nil)
+            precondition(monitor.perform(.dismiss, on: previous, trusted: true).error == nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 let remaining = scan().filter { $0.scope == .windows }
                 precondition(remaining.count == 1 && remaining.first?.title == "Duplicate")
@@ -79,7 +80,7 @@ enum WindowTests {
                 precondition(monitor.perform(.show, on: remaining[0], trusted: true).error != nil)
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
-                print("PASS  AppKit windows, duplicate titles, focus, stable identity, stale targets and exact close")
+                print("PASS  AppKit windows, duplicate titles, focus, stable identity, changed titles, stale targets and exact close")
                 testUnlisted()
                 testHandover()
                 testBatch()
@@ -209,14 +210,14 @@ enum WindowTests {
         gone.window.close()
         let selection = Set(review.candidates.filter { $0.title != keep.title }.map(\.id))
         let sent = review.selected(selection).filter { attempt($0) }
-        precondition(Set(sent.map(\.title)) == [one.title, two.title])
+        precondition(Set(sent.map(\.title)) == [one.title, two.title, "Fixture 4"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            precondition(!one.window.isVisible && !two.window.isVisible)
-            for kept in [keep, used, changed, newer] {
+            precondition(!one.window.isVisible && !two.window.isVisible && !changed.window.isVisible)
+            for kept in [keep, used, newer] {
                 precondition(kept.window.isVisible)
                 kept.window.close()
             }
-            print("PASS  Bulk close requests for two windows, skipping used, renamed, gone, new and deselected windows")
+            print("PASS  Bulk close requests for three windows, one of them renamed, skipping used, gone, new and deselected windows")
             NSApp.terminate(nil)
         }
     }

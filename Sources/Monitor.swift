@@ -145,7 +145,7 @@ final class Inventory<Window: WindowHandle> {
         if owner.app.isActive, Window.focusedWindow(of: owner.app.processIdentifier) == window {
             return false
         }
-        // The normal close path re-reads membership, title and close button.
+        // The normal close path re-reads membership and the close button.
         return perform(.dismiss, on: entry, trusted: trusted).error == nil
     }
 
@@ -169,9 +169,8 @@ final class Inventory<Window: WindowHandle> {
             let raised = window.raise()
             return ActionResult(activate: owner.app, error: raised ? nil : "The app couldn’t bring this window forward.")
         case .dismiss:
-            guard window.title == entry.title else {
-                return ActionResult(error: "The window title changed. Review the list and try again.")
-            }
+            // The handle identifies the window. Terminals, players and web pages
+            // change their titles all the time without being used.
             guard window.canClose, window.pressClose() else {
                 return ActionResult(error: "The app didn’t accept the close request. Check for an open dialog or use Show.")
             }
@@ -299,7 +298,7 @@ final class Monitor: ObservableObject {
             acting = false
             if skipped > 0 {
                 let count = skipped == 1 ? "1 window" : "\(skipped) windows"
-                error = "Skipped \(count). Some windows changed, became active, or could no longer be closed."
+                error = "Skipped \(count). Some windows were used in the meantime or could no longer be closed."
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self.refresh() }
             return

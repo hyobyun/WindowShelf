@@ -28,7 +28,7 @@ A macOS menu bar app that puts your least recently used windows first. Find the 
 
 1. In **Windows**, open **Close older than 24 hours**. Pick a preset or **Custom…** to set a whole number of minutes, hours or days, from one minute to 365 days. This preference survives a restart. Changing it never triggers a close.
 2. Open the dropdown and choose **Review … windows**. This includes only closable windows in the current search and idle filter that have been idle longer than your cutoff. Clear the filters to consider all windows. A window marked **≥** qualifies only after WindowShelf has observed it for longer than the cutoff.
-3. Uncheck any windows to keep, then confirm the selected count. WindowShelf checks each window again and skips ones it sees being used, renamed or closed during review. New windows are excluded. The action never sends a quit request to an app.
+3. Uncheck any windows to keep, then confirm the selected count. WindowShelf checks each window again and skips ones it sees being used or closed during review. A title that changes by itself, as in a terminal or a music player, makes no difference. New windows are excluded. The action never sends a quit request to an app.
 
 <img src="Docs/review.png" alt="Review two idle windows and uncheck any to keep before confirming" width="540">
 
