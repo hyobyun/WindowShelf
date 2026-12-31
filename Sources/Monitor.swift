@@ -1,0 +1,243 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+
+private struct WindowRecord {
+    let id = UUID()
+    var activity: Activity
+}
+
+private final class AppRecord<Window: WindowHandle> {
+    let id = UUID()
+    let app: NSRunningApplication
+    var activity: Activity
+    var windows: [Window: WindowRecord] = [:]
+    var hasWindowList = false
+
+    init(_ app: NSRunningApplication, firstSeen: Date) {
+        self.app = app
+        activity = Activity(firstSeen: firstSeen)
+    }
+
+    var canQuit: Bool { app.bundleIdentifier != "com.apple.finder" }
+
+    func record(_ date: Date, trusted: Bool) {
+        activity.record(date)
+        guard trusted, let window = Window.focusedWindow(of: app.processIdentifier) else { return }
+        windows[window, default: WindowRecord(activity: .init(firstSeen: date))].activity.record(date)
+    }
+
+    func scan(at now: Date, trusted: Bool) {
+        hasWindowList = false
+        guard trusted else {
+            windows.removeAll()
+            return
+        }
+        // A timeout should neither erase the history nor offer stale actions.
+        guard let current = Window.windows(of: app.processIdentifier) else { return }
+        hasWindowList = true
+        var live: [Window: WindowRecord] = [:]
+        for window in current {
+            live[window] = windows[window] ?? WindowRecord(activity: .init(firstSeen: now))
+        }
+        windows = live
+    }
+
+    func entries() -> [Entry] {
+        let name = app.localizedName ?? app.bundleIdentifier ?? "Application"
+        let summary = Entry(
+            id: id, owner: id, appName: name, appURL: app.bundleURL,
+            windowTitle: nil, minimized: false,
+            windowCount: hasWindowList ? windows.count : nil,
+            canDismiss: canQuit, activity: activity
+        )
+        guard hasWindowList else { return [summary] }
+        return [summary] + windows.map { window, info in
+            Entry(
+                id: info.id, owner: id, appName: name, appURL: app.bundleURL,
+                windowTitle: window.title, minimized: window.isMinimized,
+                windowCount: nil, canDismiss: window.canClose,
+                activity: info.activity
+            )
+        }
+    }
+}
+
+enum ShelfAction { case show, dismiss }
+
+struct ActionResult {
+    var activate: NSRunningApplication?
+    var error: String?
+}
+
+// Confined to one worker queue. Only immutable snapshots cross to the UI.
+final class Inventory<Window: WindowHandle> {
+    private var apps: [pid_t: AppRecord<Window>] = [:]
+
+    private func item(_ app: NSRunningApplication, at date: Date) -> AppRecord<Window> {
+        let pid = app.processIdentifier
+        if let existing = apps[pid], existing.app.isEqual(app), !existing.app.isTerminated {
+            return existing
+        }
+        let created = AppRecord<Window>(app, firstSeen: date)
+        apps[pid] = created
+        return created
+    }
+
+    func record(_ app: NSRunningApplication, event: Date, trusted: Bool) {
+        guard !app.isTerminated else { return }
+        item(app, at: event).record(event, trusted: trusted)
+    }
+
+    func scan(_ running: [NSRunningApplication], at date: Date, trusted: Bool, display: Bool) -> [Entry]? {
+        let live = Set(running.map(\.processIdentifier))
+        apps = apps.filter { live.contains($0.key) && !$0.value.app.isTerminated }
+        for app in running where !app.isTerminated {
+            item(app, at: date).scan(at: date, trusted: trusted)
+        }
+        return display ? apps.values.flatMap { $0.entries() } : nil
+    }
+
+    func perform(_ action: ShelfAction, on entry: Entry, trusted: Bool) -> ActionResult {
+        let stale = ActionResult(error: "This item is no longer available. The list will refresh.")
+        guard let owner = apps.values.first(where: { $0.id == entry.owner }),
+              !owner.app.isTerminated else { return stale }
+        if entry.scope == .apps {
+            guard owner.id == entry.id else { return stale }
+            if action == .show { return ActionResult(activate: owner.app) }
+            guard owner.canQuit, owner.app.terminate() else {
+                return ActionResult(error: "\(entry.appName) declined the quit request.")
+            }
+            return ActionResult()
+        }
+        guard trusted,
+              let window = owner.windows.first(where: { $0.value.id == entry.id })?.key,
+              Window.windows(of: owner.app.processIdentifier)?.contains(window) == true else { return stale }
+        switch action {
+        case .show:
+            let raised = window.raise()
+            return ActionResult(activate: owner.app, error: raised ? nil : "The app couldn’t bring this window forward.")
+        case .dismiss:
+            guard window.title == entry.title else {
+                return ActionResult(error: "The window title changed. Review the list and try again.")
+            }
+            guard window.canClose, window.pressClose() else {
+                return ActionResult(error: "The app didn’t accept the close request. Check for an open dialog or use Show.")
+            }
+            return ActionResult()
+        }
+    }
+}
+
+final class Monitor: ObservableObject {
+    @Published private(set) var entries: [Entry] = []
+    @Published private(set) var trusted = AXIsProcessTrusted()
+    @Published private(set) var refreshing = false
+    @Published private(set) var acting = false
+    @Published private(set) var now = Date()
+    @Published var error: String?
+
+    let started = Date()
+    private let queue = DispatchQueue(label: "WindowShelf.activity", qos: .utility)
+    private let inventory = Inventory<LiveWindow>()
+    private var input = InputSample(start: Date())
+    private var timer: Timer?
+    private var busy = false
+    private var pending = false
+    private var lastScan = Date.distantPast
+    weak var window: NSWindow?
+
+    #if PREVIEW
+    func preview(_ sample: [Entry], trusted: Bool) {
+        self.trusted = trusted
+        entries = sample
+    }
+    #endif
+
+    func start() {
+        queue.async { LiveWindow.configure() }
+        refresh()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        timer.tolerance = 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func requestAccess() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func refresh() {
+        pending = true
+        tick()
+    }
+
+    private static func include(_ app: NSRunningApplication) -> Bool {
+        app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier != getpid()
+    }
+
+    private func tick() {
+        guard !busy else { return }
+        let date = Date()
+        let display = window?.isVisible == true && window?.isMiniaturized == false
+        if display { now = date }
+
+        let allowed = AXIsProcessTrusted()
+        if allowed != trusted {
+            trusted = allowed
+            if !allowed { entries.removeAll() }
+            pending = true
+        }
+        let scan = pending || date.timeIntervalSince(lastScan) >= (display ? 6 : 30)
+        // Read elapsed times only. No event taps, key codes, or pointer locations.
+        let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                    .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+        let since = types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+            .min() ?? .infinity
+        let event = input.consume(at: date, secondsSinceInput: since)
+        let workspace = NSWorkspace.shared
+        let app = workspace.frontmostApplication.flatMap { Self.include($0) ? $0 : nil }
+        guard scan || (event != nil && app != nil) else { return }
+        let running = scan ? workspace.runningApplications.filter(Self.include) : []
+        if scan {
+            lastScan = date
+            refreshing = display
+            pending = false
+        }
+        busy = true
+        queue.async { [inventory] in
+            if let event, let app, app.isActive { inventory.record(app, event: event, trusted: allowed) }
+            let result = scan ? inventory.scan(running, at: date, trusted: allowed, display: display) : nil
+            DispatchQueue.main.async {
+                if let result, result != self.entries { self.entries = result }
+                self.busy = false
+                self.refreshing = false
+                if self.pending { self.tick() }
+            }
+        }
+    }
+
+    func perform(_ action: ShelfAction, on entry: Entry) {
+        guard !acting else { return }
+        acting = true
+        queue.async { [inventory] in
+            let result = inventory.perform(action, on: entry, trusted: AXIsProcessTrusted())
+            DispatchQueue.main.async {
+                self.acting = false
+                if let app = result.activate {
+                    app.unhide()
+                    NSApp.yieldActivation(to: app)
+                    if !app.activate(options: []) {
+                        self.error = "Couldn’t activate \(entry.appName)."
+                    }
+                }
+                if let error = result.error { self.error = error }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self.refresh() }
+            }
+        }
+    }
+}

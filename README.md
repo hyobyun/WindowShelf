@@ -1,0 +1,60 @@
+# WindowShelf
+
+A macOS menu bar app that puts your least recently used windows first. Find the ones you left open, bring one forward to check it, then decide whether to close it or quit the entire app.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/dark.png">
+  <img src="Docs/windows.png" alt="WindowShelf with sample windows ordered by time since last use, including Show and Close controls" width="760">
+</picture>
+
+*Example with fictional window titles and activity.*
+
+## Getting started
+
+1. Open **WindowShelf**. Click the stack of rectangles in the menu bar to bring it back at any time.
+2. In **Windows**, click **Open Accessibility Settings**. Enable WindowShelf under **System Settings → Privacy & Security → Accessibility**. If it’s missing, click **+** and choose the installed app. [Apple’s guide to this permission](https://support.apple.com/guide/mac-help/mh43185/mac) explains what it allows. You can use **Apps** without granting it.
+3. Leave WindowShelf running. Close its panel with the red button or ⌘W. Quit WindowShelf from the **•••** menu to stop tracking and clear the session.
+
+### Reviewing idle windows
+
+- Choose **Windows** to review individual windows, or **Apps** to see when each app was last used across all its windows. Apps with no windows also appear.
+- Select an **Idle for** threshold, search by app or window title, or click **Oldest first** to reverse the order. Hover over a time for the date and time. Press ⌘R to refresh.
+- **Show** brings the selected item forward. **Close…** asks for confirmation and presses that window’s standard close button. **Quit…** asks for confirmation and sends the entire app a normal quit request. Closing a browser window can close all its tabs.
+- The owning app decides whether to show a save prompt. Check for unsaved work before confirming. WindowShelf never force quits or automatically closes anything. Finder’s Quit button stays disabled.
+
+## What the times mean
+
+**2h ago** means WindowShelf observed activity about two hours ago. **≥ 2h** means WindowShelf has seen that window for two hours without observing any activity in it. Its actual last use could be much earlier. Just-discovered windows start at **Just seen**.
+
+WindowShelf samples [time since keyboard, click, drag and scroll events](https://developer.apple.com/documentation/coregraphics/cgeventsource/secondssincelasteventtype%28_%3Aeventtype%3A%29) about once a second. When new input occurs, it credits the frontmost regular app and its focused window. Moving the pointer alone doesn't count. Background scrolling, very quick focus changes, slow apps and long periods spent reading can make the time approximate. The app refreshes the window list every six seconds with the panel open and every thirty seconds in the background.
+
+Only windows that apps expose through macOS Accessibility can appear. Some apps or Spaces may hide windows or omit their close buttons. Browser tabs share a window's history. WindowShelf keeps separate identities for windows with matching titles and checks the live target again before closing.
+
+### Privacy
+
+WindowShelf uses the Accessibility permission to get window identities, titles and controls. This is a broad macOS permission. Grant it only to a build you trust. The app reads input timing without capturing keystrokes, pointer locations, screenshots or document contents. Activity and window titles stay in memory. The app has no network requests, analytics or history files.
+
+Tracking starts when WindowShelf launches. Per-window tracking starts once Accessibility access is available. Quitting or restarting clears the history. For tracking after sign-in, you can add WindowShelf to **Open at Login** in System Settings. The app leaves login settings alone.
+
+## Install or build
+
+Requires macOS 14 or newer. The [Apple silicon release](https://github.com/hyobyun/WindowShelf/releases/latest) is signed locally with an ad hoc signature and has no Apple notarization. macOS may block a downloaded copy. You can build from source using Apple's Command Line Tools for Xcode. No package manager or third-party libraries are required.
+
+```sh
+git clone https://github.com/hyobyun/WindowShelf.git
+cd WindowShelf
+./build.sh
+mkdir -p "$HOME/Applications"
+ditto dist/WindowShelf.app "$HOME/Applications/WindowShelf.app"
+open "$HOME/Applications/WindowShelf.app"
+```
+
+The build targets the current Mac's architecture. To sign with a local code-signing identity, set `CODE_SIGN_IDENTITY` when running `./build.sh`. Quit WindowShelf before replacing a previous build. Rebuilding an ad hoc signed app may require removing and adding it again in Accessibility settings.
+
+## Verification
+
+Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, stale handles, and permission loss. An AppKit test closes one of two disposable windows through its own button. A separate test requests normal termination of its own child app. Neither test needs access to your apps.
+
+Run `./preview.sh` to render the panel in light and dark mode using sample data in `.build/`.
+
+To check the cross-app Accessibility integration, open two disposable documents in separate TextEdit windows. Type in each a few seconds apart. In WindowShelf, check their order, use **Show** to verify the target, then choose **Close…** on one. Cancel once and confirm the second time. Check that the other window remains open and that any save prompts are handled by TextEdit.
