@@ -145,11 +145,13 @@ final class Inventory<Window: WindowHandle> {
         if owner.app.isActive, Window.focusedWindow(of: owner.app.processIdentifier) == window {
             return false
         }
-        // The normal close path re-reads membership and the close button.
-        return perform(.dismiss, on: entry, trusted: trusted).error == nil
+        // The normal close path re-reads membership and the close button. A tab
+        // behind this window may have been used more recently, so check those too.
+        return perform(.dismiss, on: entry, trusted: trusted) { threshold.includes($0, at: date) }.error == nil
     }
 
-    func perform(_ action: ShelfAction, on entry: Entry, trusted: Bool) -> ActionResult {
+    func perform(_ action: ShelfAction, on entry: Entry, trusted: Bool,
+                 closingTabs include: (Activity) -> Bool = { _ in true }) -> ActionResult {
         let stale = ActionResult(error: "This item is no longer available. The list will refresh.")
         guard let owner = apps.values.first(where: { $0.id == entry.owner }),
               !owner.app.isTerminated else { return stale }
@@ -161,9 +163,10 @@ final class Inventory<Window: WindowHandle> {
             }
             return ActionResult()
         }
+        let pid = owner.app.processIdentifier
         guard trusted,
               let window = owner.windows.first(where: { $0.value.id == entry.id })?.key,
-              Window.windows(of: owner.app.processIdentifier)?.contains(window) == true else { return stale }
+              let listed = Window.windows(of: pid), listed.contains(window) else { return stale }
         switch action {
         case .show:
             let raised = window.raise()
@@ -171,11 +174,45 @@ final class Inventory<Window: WindowHandle> {
         case .dismiss:
             // The handle identifies the window. Terminals, players and web pages
             // change their titles all the time without being used.
-            guard window.canClose, window.pressClose() else {
-                return ActionResult(error: "The app didn’t accept the close request. Check for an open dialog or use Show.")
+            guard window.canClose,
+                  close(window, tabs: entry.minimized ? 1 : window.tabCount, of: owner, listed: listed, include: include) else {
+                return ActionResult(error: "The app didn’t close this window or some of its tabs. Check for an open dialog or use Show.")
             }
             return ActionResult()
         }
+    }
+
+    // Each native tab is a window of its own, and only the front one is listed. A
+    // click on its close button closes all tabs, but a press through Accessibility
+    // closes just that one. Repeat it for each tab that comes forward in its place.
+    // Minimized windows list every tab, so there each one closes on its own.
+    private func close(_ window: Window, tabs: Int, of owner: AppRecord<Window>, listed: [Window],
+                       include: (Activity) -> Bool) -> Bool {
+        guard tabs > 1, let position = window.position else { return window.pressClose() }
+        let pid = owner.app.processIdentifier
+        var front = window, known = listed
+        for _ in 1..<tabs {
+            _ = front.pressClose()
+            // A tab that stays open may be asking about unsaved changes.
+            guard wait(2, for: { Window.windows(of: pid)?.contains(front) == false ? true : nil }) != nil else { return false }
+            // Nothing comes forward if the app closes all its tabs at once.
+            guard let next = wait(0.5, for: {
+                Window.windows(of: pid)?.first { !known.contains($0) && $0.position == position }
+            }) else { return true }
+            if let info = owner.windows[next], !include(info.activity) { return false }
+            known.append(next)
+            front = next
+        }
+        return front.pressClose()
+    }
+
+    private func wait<Result>(_ seconds: TimeInterval, for look: () -> Result?) -> Result? {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if let result = look() { return result }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while Date() < deadline
+        return nil
     }
 }
 
@@ -288,16 +325,20 @@ final class Monitor: ObservableObject {
         let targets = review.selected(selected)
         guard !acting, !targets.isEmpty else { return }
         acting = true
-        closeNext(targets[...], threshold: review.threshold, skipped: 0)
+        closeNext(targets[...], threshold: review.threshold)
     }
 
     // Return to the main run loop between requests. This lets activity samples
     // and permission changes reach the worker in the middle of a long batch.
-    private func closeNext(_ targets: ArraySlice<Entry>, threshold: CloseThreshold, skipped: Int) {
+    private func closeNext(_ targets: ArraySlice<Entry>, threshold: CloseThreshold,
+                           skipped: [Entry] = [], closed: Bool = false) {
         guard let entry = targets.first else {
+            // Once a tab of a minimized window closes, the others are listed only
+            // while they are in front. Go through them again as long as that helps.
+            if closed, !skipped.isEmpty { return closeNext(skipped[...], threshold: threshold) }
             acting = false
-            if skipped > 0 {
-                let count = skipped == 1 ? "1 window" : "\(skipped) windows"
+            if !skipped.isEmpty {
+                let count = skipped.count == 1 ? "1 window" : "\(skipped.count) windows"
                 error = "Skipped \(count). Some windows were used in the meantime or could no longer be closed."
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self.refresh() }
@@ -307,7 +348,8 @@ final class Monitor: ObservableObject {
             let accepted = inventory.closeReviewed(entry, threshold: threshold, at: Date(),
                                                    trusted: AXIsProcessTrusted())
             DispatchQueue.main.async {
-                self.closeNext(targets.dropFirst(), threshold: threshold, skipped: skipped + (accepted ? 0 : 1))
+                self.closeNext(targets.dropFirst(), threshold: threshold,
+                               skipped: accepted ? skipped : skipped + [entry], closed: closed || accepted)
             }
         }
     }

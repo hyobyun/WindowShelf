@@ -154,8 +154,12 @@ struct CloseThreshold: Equatable {
         return "\(amount) \(amount == 1 ? String(plural.dropLast()) : plural)"
     }
 
+    func includes(_ activity: Activity, at now: Date) -> Bool {
+        activity.idle(at: now) > Double(minutes * 60)
+    }
+
     func includes(_ entry: Entry, at now: Date) -> Bool {
-        entry.scope == .windows && entry.canDismiss && entry.activity.idle(at: now) > Double(minutes * 60)
+        entry.scope == .windows && entry.canDismiss && includes(entry.activity, at: now)
     }
 }
 
