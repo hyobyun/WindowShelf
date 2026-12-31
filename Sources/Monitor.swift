@@ -22,9 +22,7 @@ private final class AppRecord<Window: WindowHandle> {
 
     var canQuit: Bool { app.bundleIdentifier != "com.apple.finder" }
 
-    func record(_ date: Date, trusted: Bool) {
-        activity.record(date)
-        guard trusted, let window = Window.focusedWindow(of: app.processIdentifier) else { return }
+    func record(_ date: Date, in window: Window) {
         windows[window, default: WindowRecord(activity: .init(firstSeen: date))].activity.record(date)
     }
 
@@ -72,6 +70,19 @@ private final class AppRecord<Window: WindowHandle> {
     }
 }
 
+// What had the focus at the last look.
+private struct Focus<Window: WindowHandle> {
+    let owner: AppRecord<Window>
+    let window: Window?
+
+    // Closed, minimized, hidden or quit since then.
+    var isGone: Bool {
+        if owner.app.isTerminated || owner.app.isHidden { return true }
+        guard let window else { return false }
+        return !window.exists || window.isMinimized
+    }
+}
+
 enum ShelfAction { case show, dismiss }
 
 struct ActionResult {
@@ -82,6 +93,7 @@ struct ActionResult {
 // Confined to one worker queue. Only immutable snapshots cross to the UI.
 final class Inventory<Window: WindowHandle> {
     private var apps: [pid_t: AppRecord<Window>] = [:]
+    private var focus: Focus<Window>?
 
     private func item(_ app: NSRunningApplication, at date: Date) -> AppRecord<Window> {
         let pid = app.processIdentifier
@@ -93,9 +105,26 @@ final class Inventory<Window: WindowHandle> {
         return created
     }
 
-    func record(_ app: NSRunningApplication, event: Date, trusted: Bool) {
-        guard !app.isTerminated else { return }
-        item(app, at: event).record(event, trusted: trusted)
+    // Without an event, this only notes what has the focus. Without an app, such
+    // as while WindowShelf is in front, the next window is a new choice.
+    func record(_ app: NSRunningApplication?, event: Date?, trusted: Bool) {
+        guard let app, !app.isTerminated else {
+            focus = nil
+            return
+        }
+        let owner = item(app, at: event ?? Date())
+        let window = trusted ? Window.focusedWindow(of: app.processIdentifier) : nil
+        let previous = focus
+        focus = Focus(owner: owner, window: window)
+        guard let event else { return }
+        // Closing, minimizing, hiding or quitting brings whatever is behind
+        // forward. That input was not use of the window it uncovered.
+        if let previous, previous.owner !== owner || previous.window != window, previous.isGone {
+            if previous.owner === owner { owner.activity.record(event) }
+            return
+        }
+        owner.activity.record(event)
+        if let window { owner.record(event, in: window) }
     }
 
     func scan(_ running: [NSRunningApplication], at date: Date, trusted: Bool, display: Bool) -> [Entry]? {
@@ -163,6 +192,7 @@ final class Monitor: ObservableObject {
 
     init(started: Date = Date()) { self.started = started }
 
+    private static let settling: TimeInterval = 0.3
     private let queue = DispatchQueue(label: "WindowShelf.activity", qos: .utility)
     private let inventory = Inventory<LiveWindow>()
     private var input = InputSample(start: Date())
@@ -201,13 +231,27 @@ final class Monitor: ObservableObject {
         tick()
     }
 
+    // Input for WindowShelf is not use of the window that comes forward next.
+    func ignoreInputSoFar() { input = InputSample(start: Date()) }
+
     private static func include(_ app: NSRunningApplication) -> Bool {
         app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier != getpid()
     }
 
-    private func tick() {
+    private func tick(settled: Bool = false) {
         guard !busy else { return }
         let date = Date()
+        // Read elapsed times only. No event taps, key codes, or pointer locations.
+        let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                    .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+        let since = types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+            .min() ?? .infinity
+        // A click or key press takes a moment to bring something else forward.
+        // Look after that, so it isn't credited to the window it leaves behind.
+        if since < Self.settling, !settled, !pending {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.settling) { self.tick(settled: true) }
+            return
+        }
         let display = window?.isVisible == true && window?.isMiniaturized == false
         if display && (pending || date.timeIntervalSince(now) >= 5) { now = date }
 
@@ -218,15 +262,9 @@ final class Monitor: ObservableObject {
             pending = true
         }
         let scan = pending || date.timeIntervalSince(lastScan) >= (display ? 6 : 30)
-        // Read elapsed times only. No event taps, key codes, or pointer locations.
-        let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-                                    .leftMouseDragged, .rightMouseDragged, .scrollWheel]
-        let since = types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
-            .min() ?? .infinity
         let event = input.consume(at: date, secondsSinceInput: since)
         let workspace = NSWorkspace.shared
         let app = workspace.frontmostApplication.flatMap { Self.include($0) ? $0 : nil }
-        guard scan || (event != nil && app != nil) else { return }
         let running = scan ? workspace.runningApplications.filter(Self.include) : []
         if scan {
             lastScan = date
@@ -235,7 +273,7 @@ final class Monitor: ObservableObject {
         }
         busy = true
         queue.async { [inventory] in
-            if let event, let app, app.isActive { inventory.record(app, event: event, trusted: allowed) }
+            inventory.record(app?.isActive == true ? app : nil, event: event, trusted: allowed)
             let result = scan ? inventory.scan(running, at: date, trusted: allowed, display: display) : nil
             DispatchQueue.main.async {
                 if let result, result != self.entries { self.entries = result }
@@ -282,6 +320,7 @@ final class Monitor: ObservableObject {
             DispatchQueue.main.async {
                 self.acting = false
                 if let app = result.activate {
+                    self.ignoreInputSoFar()
                     app.unhide()
                     NSApp.yieldActivation(to: app)
                     if !app.activate(options: []) {

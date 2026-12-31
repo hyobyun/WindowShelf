@@ -81,6 +81,7 @@ enum WindowTests {
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, stale targets and exact close")
                 testUnlisted()
+                testHandover()
                 testBatch()
             }
         }
@@ -125,6 +126,60 @@ enum WindowTests {
         precondition(find(scan([here, away], after: 420))!.id != before.id)
         for fixture in [here, away] { fixture.window.close() }
         print("PASS  History of windows on another desktop, use before the next scan, and closed windows forgotten")
+    }
+
+    // Closing the window in front is not use of the one behind it.
+    @MainActor private static func testHandover() {
+        let front = makeWindow(), behind = makeWindow(), other = makeWindow()
+        front.window.title = "Front"
+        behind.window.title = "Behind"
+        other.window.title = "Other"
+        TestWindow.fixtures = [front, behind, other]
+        let inventory = Inventory<TestWindow>()
+        let app = NSRunningApplication.current
+        let start = Date().addingTimeInterval(-100)
+        func entry(_ title: String?) -> Entry {
+            inventory.scan([app], at: start, trusted: true, display: true)!.first { $0.windowTitle == title }!
+        }
+        func input(at seconds: TimeInterval, in window: TestWindow?) -> Date {
+            TestWindow.focused = window
+            let date = start.addingTimeInterval(seconds)
+            inventory.record(app, event: date, trusted: true)
+            return date
+        }
+        _ = entry(nil)
+        let click = input(at: 10, in: front)
+        precondition(entry("Front").activity.lastUsed == click)
+        front.window.close()
+        let commandW = input(at: 20, in: behind)
+        precondition(entry("Behind").activity.lastUsed == nil && entry(nil).activity.lastUsed == commandW)
+        let typing = input(at: 30, in: behind)
+        precondition(entry("Behind").activity.lastUsed == typing)
+
+        // Going to another window while this one stays open is use of that window.
+        let choice = input(at: 40, in: other)
+        precondition(entry("Other").activity.lastUsed == choice)
+
+        // A look without input counts for nothing, but it notes what has the focus.
+        TestWindow.focused = behind
+        inventory.record(app, event: nil, trusted: true)
+        precondition(entry("Behind").activity.lastUsed == typing)
+        behind.window.close()
+        _ = input(at: 50, in: other)
+        precondition(entry("Other").activity.lastUsed == choice)
+
+        // Closing a window from WindowShelf and then clicking another is a choice too.
+        let last = makeWindow()
+        last.window.title = "Last"
+        TestWindow.fixtures?.append(last)
+        _ = input(at: 60, in: other)
+        inventory.record(nil, event: nil, trusted: true)
+        other.window.close()
+        let next = input(at: 70, in: last)
+        precondition(entry("Last").activity.lastUsed == next)
+        TestWindow.focused = nil
+        last.window.close()
+        print("PASS  Input credited to chosen windows, but not to a window uncovered by closing another")
     }
 
     @MainActor private static func testBatch() {
