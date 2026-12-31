@@ -24,6 +24,18 @@ A macOS menu bar app that puts your least recently used windows first. Find the 
 - **Show** brings the selected item forward. **Close…** asks for confirmation and closes that window with all its tabs, using its standard close button. **Quit…** asks for confirmation and sends the entire app a normal quit request.
 - The owning app decides whether to show a save prompt. If a native macOS tab shows one, the tabs behind it stay open. Check for unsaved work before confirming. WindowShelf never force quits or automatically closes anything. Finder’s Quit button stays disabled.
 
+### Keep an app or window open
+
+Click the **shield** beside a row to exclude it. A filled shield means WindowShelf will skip it. **Show** still works.
+
+- **Always Exclude [app name]** protects every window of that app, including future windows.
+- **Always Exclude This Window…** saves its current title after you confirm. While WindowShelf is running, it follows that window even if the title changes. It also protects other windows with the same exact title in that app. After a restart, the saved title is what matches. For a browser or terminal whose title often changes, exclude the whole app if it must always stay open.
+- **Exclusions** in the toolbar lets you review and remove saved rules, even when the app or window is closed. If both an app and one of its windows are excluded, removing the app rule leaves the window rule in place.
+
+Excluded windows stay out of bulk reviews and have **Close** disabled. WindowShelf also disables **Quit** for apps with any saved window rule because a protected window may be on another desktop or behind a tab. A rule only affects actions in WindowShelf. You can still close windows normally in their own apps.
+
+<img src="Docs/exclusions.png" alt="Manage an app exclusion for Notes and a window title exclusion for Safari" width="510">
+
 ### Closing several windows at once
 
 1. In **Windows**, open **Close older than 24 hours**. Pick a preset or **Custom…** to set a whole number of minutes, hours or days, from one minute to 365 days. This preference survives a restart. Changing it never triggers a close.
@@ -42,7 +54,7 @@ Only windows that apps expose through macOS Accessibility can appear. Apps leave
 
 ### Privacy
 
-WindowShelf uses the Accessibility permission to get window identities, titles and controls. This is a broad macOS permission. Grant it only to a build you trust. `build.sh` signs the app with Apple's hardened runtime, so other programs can't load code into it to use that permission. The app reads input timing without capturing keystrokes, pointer locations, screenshots or document contents. Activity and window titles stay in memory. The close cutoff is stored locally in app preferences. The app has no network requests, analytics or history files.
+WindowShelf uses the Accessibility permission to get window identities, titles and controls. This is a broad macOS permission. Grant it only to a build you trust. `build.sh` signs the app with Apple's hardened runtime, so other programs can't load code into it to use that permission. The app reads input timing without capturing keystrokes, pointer locations, screenshots or document contents. Activity and ordinary window titles stay in memory. App preferences on this Mac store the close cutoff and exclusions. Excluding an app saves its name and identifier. Excluding a window also saves the exact title you confirm. Removing an exclusion deletes it from these preferences. The app has no network requests, analytics or history files.
 
 Tracking starts when WindowShelf launches. Per-window tracking starts once Accessibility access is available. Quitting or restarting clears the history. For tracking after sign-in, you can add WindowShelf to **Open at Login** in System Settings. The app leaves login settings alone.
 
@@ -67,7 +79,7 @@ The build targets the current Mac's architecture. Run `./package.sh` to build an
 
 ## Verification
 
-Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, windows on other desktops, stale handles, and permission loss. AppKit tests exercise single and bulk close actions on disposable windows, including native tabs, selection changes, new windows and activity during review. A separate test requests normal termination of its own child app. Tests need no access to your apps.
+Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, windows on other desktops, stale handles, and permission loss. AppKit tests exercise single and bulk close actions on disposable windows, including native tabs, selection changes, new windows and activity during review. They check that exclusions survive a reload and prevent direct closes, stale bulk requests and app quits. A separate test requests normal termination of its own child app. Tests need no access to your apps.
 
 Run `./preview.sh` to render the panel in light and dark mode using sample data in `.build/`.
 

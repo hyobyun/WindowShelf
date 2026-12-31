@@ -26,6 +26,17 @@ enum QuitTests {
             let inventory = Inventory<LiveWindow>()
             let rows = inventory.scan([target], at: Date(), trusted: false, display: true)!
             precondition(rows.count == 1 && rows[0].scope == .apps)
+            let appRule = Exclusion(entry: rows[0], scope: .apps)
+            let window = Entry(id: UUID(), owner: rows[0].owner, appName: rows[0].appName, appURL: rows[0].appURL,
+                               windowTitle: "Protected", minimized: false, windowCount: nil,
+                               canDismiss: true, activity: rows[0].activity, bundleID: rows[0].bundleID)
+            for rule in [appRule, Exclusion(entry: window, scope: .windows)] {
+                inventory.setExclusions([rule])
+                precondition(inventory.perform(.dismiss, on: rows[0], trusted: false).error != nil)
+                precondition(child.isRunning)
+            }
+            inventory.setExclusions([])
+            print("PASS  App and window exclusions both prevent Quit, including without Accessibility")
             precondition(inventory.perform(.dismiss, on: rows[0], trusted: false).error == nil)
             let timeout = Date().addingTimeInterval(3)
             while child.isRunning && Date() < timeout {

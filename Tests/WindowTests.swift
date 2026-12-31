@@ -94,6 +94,7 @@ enum WindowTests {
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, changed titles, stale targets and exact close")
+                testExclusions()
                 testUnlisted()
                 testHandover()
                 testTabs()
@@ -101,6 +102,78 @@ enum WindowTests {
             }
         }
         application.run()
+    }
+
+    @MainActor private static func testExclusions() {
+        let first = makeWindow(), other = makeWindow(), duplicate = makeWindow()
+        defer { for fixture in [first, other, duplicate] { fixture.window.close() } }
+        first.window.title = "Project"
+        other.window.title = "Private unrelated title"
+        duplicate.window.title = "Project"
+        let now = Date()
+        let day = CloseThreshold(minutes: 1440)
+        let inventory = Inventory<TestWindow>()
+        TestWindow.fixtures = [first, other, duplicate]
+        func scan(_ inventory: Inventory<TestWindow>) -> [Entry] {
+            inventory.scan([.current], at: now.addingTimeInterval(-90000), trusted: true, display: true)!
+        }
+        let before = scan(inventory)
+        let stale = before.first { $0.windowTitle == "Project" }!
+        let app = before.first { $0.scope == .apps }!
+        let windowRule = Exclusion(entry: stale, scope: .windows)
+        let appRule = Exclusion(entry: app, scope: .apps)
+        let suite = "WindowShelfTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try! Exclusion.save([windowRule, appRule], to: defaults)
+        let restored = Exclusion.load(from: UserDefaults(suiteName: suite)!)
+        precondition(restored == [windowRule, appRule])
+        precondition(restored.compactMap(\.windowTitle) == ["Project"])
+        let relaunched = Inventory<TestWindow>(exclusions: restored)
+        let allProtected = scan(relaunched)
+        precondition(allProtected.allSatisfy { !$0.allowsDismiss })
+        precondition(CloseReview(visible: allProtected, threshold: day, date: now).candidates.isEmpty)
+
+        inventory.setExclusions([windowRule], pinning: stale)
+        let after = scan(inventory)
+        precondition(after.filter { $0.scope == .windows && $0.exclusion == windowRule }.count == 2)
+        precondition(after.first { $0.scope == .apps }?.allowsDismiss == false)
+        precondition(CloseReview(visible: after, threshold: day, date: now).candidates.map(\.title) == [other.title])
+        precondition(!inventory.closeReviewed(stale, threshold: day, at: now, trusted: true))
+        precondition(inventory.perform(.dismiss, on: stale, trusted: true).error != nil)
+        precondition(inventory.perform(.show, on: stale, trusted: true).error == nil)
+        TestWindow.focused = nil
+
+        // A different Space, a rename and an old confirmation cannot defeat a rule.
+        TestWindow.fixtures = [other]
+        _ = scan(inventory)
+        first.window.title = "Changed"
+        duplicate.window.title = "Changed again"
+        TestWindow.fixtures = [first, other, duplicate]
+        precondition(scan(inventory).filter { $0.allowsDismiss }.map(\.title) == [other.title])
+        precondition(inventory.perform(.dismiss, on: stale, trusted: true).error != nil)
+        // A window that started matching *after* the review must stay open too.
+        let oldOther = after.first { $0.title == other.title }!
+        other.window.title = "Project"
+        precondition(!inventory.closeReviewed(oldOther, threshold: day, at: now, trusted: true))
+        precondition([first, other, duplicate].allSatisfy(\.exists))
+        inventory.setExclusions([])
+        precondition(scan(inventory).filter { $0.scope == .windows && $0.allowsDismiss }.count == 3)
+
+        // Pin the selected handle even if the title changed during confirmation.
+        inventory.setExclusions([windowRule], pinning: stale)
+        precondition(inventory.perform(.dismiss, on: stale, trusted: true).error != nil)
+        inventory.setExclusions([appRule])
+        precondition(inventory.perform(.dismiss, on: stale, trusted: true).error != nil)
+        precondition(!inventory.closeReviewed(stale, threshold: day, at: now, trusted: true))
+        // An identically named window in a different bundle remains actionable.
+        var unrelated = stale
+        unrelated.bundleID = "org.example.unrelated"
+        inventory.setExclusions([Exclusion(entry: unrelated, scope: .windows)])
+        precondition(scan(inventory).allSatisfy { $0.exclusion == nil })
+        try! Exclusion.save([], to: defaults)
+        precondition(Exclusion.load(from: defaults).isEmpty)
+        print("PASS  Exclusions persist, follow live windows, block stale requests and stay scoped to one app")
     }
 
     // Open windows leave the list while another desktop or tab is in front.
@@ -241,6 +314,19 @@ enum WindowTests {
         precondition(!inventory.closeReviewed(idle, threshold: CloseThreshold(minutes: 1440), at: Date(), trusted: true))
         precondition(recent.map(\.exists) == [false, true, true])
         for tab in recent.dropFirst() { tab.window.close() }
+
+        // A tab behind the front one must remain protected even when it was
+        // hidden during the last scan and comes forward during a close loop.
+        let protectedTabs = makeTabs()
+        TestWindow.minimized = true
+        let tabEntries = rows(protectedTabs)
+        TestWindow.minimized = false
+        inventory.setExclusions(tabEntries.dropFirst().map { Exclusion(entry: $0, scope: .windows) })
+        let unprotected = rows(protectedTabs)[0]
+        precondition(!close(unprotected) && protectedTabs.map(\.exists) == [false, true, true])
+        inventory.setExclusions([])
+        for tab in protectedTabs.dropFirst() { tab.window.close() }
+        print("PASS  An excluded background tab cannot be closed through its front tab")
 
         // A minimized window has a row for each tab. Closing one brings the window
         // back, and then the others have to wait until they are in front.

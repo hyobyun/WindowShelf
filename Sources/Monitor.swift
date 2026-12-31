@@ -6,6 +6,7 @@ private struct WindowRecord {
     let id = UUID()
     var activity: Activity
     var listed = true
+    var exclusionID: UUID?
 }
 
 private final class AppRecord<Window: WindowHandle> {
@@ -14,9 +15,13 @@ private final class AppRecord<Window: WindowHandle> {
     var activity: Activity
     var windows: [Window: WindowRecord] = [:]
     var hasWindowList = false
+    let appKey: String
+    let name: String
 
     init(_ app: NSRunningApplication, firstSeen: Date) {
         self.app = app
+        name = app.localizedName ?? app.bundleIdentifier ?? "Application"
+        appKey = Exclusion.key(bundleID: app.bundleIdentifier, url: app.bundleURL, name: name)
         activity = Activity(firstSeen: firstSeen)
     }
 
@@ -26,7 +31,23 @@ private final class AppRecord<Window: WindowHandle> {
         windows[window, default: WindowRecord(activity: .init(firstSeen: date))].activity.record(date)
     }
 
-    func scan(at now: Date, trusted: Bool) {
+    // Pin a title match to this live handle until it closes or the rule is
+    // removed. Dynamic titles must not silently cancel an exclusion.
+    func exclusion(for window: Window, title: String? = nil, rules: [Exclusion]) -> Exclusion? {
+        if let id = windows[window]?.exclusionID, let pinned = rules.first(where: { $0.id == id }) {
+            return pinned
+        }
+        if rules.contains(where: { $0.windowTitle != nil }) {
+            let title = title ?? window.title
+            if let match = rules.first(where: { $0.windowTitle == title }) {
+                windows[window]?.exclusionID = match.id
+                return match
+            }
+        }
+        return rules.first { $0.windowTitle == nil }
+    }
+
+    func scan(at now: Date, trusted: Bool, backgroundRules: [Exclusion]) {
         hasWindowList = false
         guard trusted else {
             windows.removeAll()
@@ -47,24 +68,32 @@ private final class AppRecord<Window: WindowHandle> {
             live[window]?.listed = false
         }
         windows = live
+        // Remember matches even while the panel is closed.
+        if backgroundRules.contains(where: { $0.windowTitle != nil }) {
+            for window in current { _ = exclusion(for: window, rules: backgroundRules) }
+        }
     }
 
-    func entries() -> [Entry] {
+    func entries(rules: [Exclusion]) -> [Entry] {
         let listed = windows.filter(\.value.listed)
-        let name = app.localizedName ?? app.bundleIdentifier ?? "Application"
+        // A hidden tab or another Space may contain a protected window.
+        // A saved window rule therefore also prevents quitting the whole app.
         let summary = Entry(
             id: id, owner: id, appName: name, appURL: app.bundleURL,
             windowTitle: nil, minimized: false,
             windowCount: hasWindowList ? listed.count : nil,
-            canDismiss: canQuit, activity: activity
+            canDismiss: canQuit, activity: activity, bundleID: app.bundleIdentifier,
+            exclusion: rules.first { $0.windowTitle == nil } ?? rules.first
         )
         guard hasWindowList else { return [summary] }
         return [summary] + listed.map { window, info in
-            Entry(
+            let title = window.title
+            return Entry(
                 id: info.id, owner: id, appName: name, appURL: app.bundleURL,
-                windowTitle: window.title, minimized: window.isMinimized,
+                windowTitle: title, minimized: window.isMinimized,
                 windowCount: nil, canDismiss: window.canClose,
-                activity: info.activity
+                activity: info.activity, bundleID: app.bundleIdentifier,
+                exclusion: exclusion(for: window, title: title, rules: rules)
             )
         }
     }
@@ -94,6 +123,23 @@ struct ActionResult {
 final class Inventory<Window: WindowHandle> {
     private var apps: [pid_t: AppRecord<Window>] = [:]
     private var focus: Focus<Window>?
+    private var exclusions: [Exclusion]
+
+    init(exclusions: [Exclusion] = []) { self.exclusions = exclusions }
+
+    private func rules(for owner: AppRecord<Window>) -> [Exclusion] {
+        exclusions.filter { $0.appKey == owner.appKey }
+    }
+
+    func setExclusions(_ rules: [Exclusion], pinning entry: Entry? = nil) {
+        exclusions = rules
+        // The title may have changed between opening the menu and confirming.
+        guard let entry, let title = entry.windowTitle,
+              let rule = rules.first(where: { $0.appKey == entry.appKey && $0.windowTitle == title }),
+              let owner = apps.values.first(where: { $0.id == entry.owner }),
+              let window = owner.windows.first(where: { $0.value.id == entry.id })?.key else { return }
+        owner.windows[window]?.exclusionID = rule.id
+    }
 
     private func item(_ app: NSRunningApplication, at date: Date) -> AppRecord<Window> {
         let pid = app.processIdentifier
@@ -131,9 +177,10 @@ final class Inventory<Window: WindowHandle> {
         let live = Set(running.map(\.processIdentifier))
         apps = apps.filter { live.contains($0.key) && !$0.value.app.isTerminated }
         for app in running where !app.isTerminated {
-            item(app, at: date).scan(at: date, trusted: trusted)
+            let owner = item(app, at: date)
+            owner.scan(at: date, trusted: trusted, backgroundRules: display ? [] : rules(for: owner))
         }
-        return display ? apps.values.flatMap { $0.entries() } : nil
+        return display ? apps.values.flatMap { $0.entries(rules: rules(for: $0)) } : nil
     }
 
     func closeReviewed(_ entry: Entry, threshold: CloseThreshold, at date: Date, trusted: Bool) -> Bool {
@@ -155,9 +202,12 @@ final class Inventory<Window: WindowHandle> {
         let stale = ActionResult(error: "This item is no longer available. The list will refresh.")
         guard let owner = apps.values.first(where: { $0.id == entry.owner }),
               !owner.app.isTerminated else { return stale }
+        let applicable = rules(for: owner)
+        let protected = ActionResult(error: "WindowShelf is protecting this item. Review Exclusions to allow closing it.")
         if entry.scope == .apps {
             guard owner.id == entry.id else { return stale }
             if action == .show { return ActionResult(activate: owner.app) }
+            guard applicable.isEmpty else { return protected }
             guard owner.canQuit, owner.app.terminate() else {
                 return ActionResult(error: "\(entry.appName) declined the quit request.")
             }
@@ -172,6 +222,8 @@ final class Inventory<Window: WindowHandle> {
             let raised = window.raise()
             return ActionResult(activate: owner.app, error: raised ? nil : "The app couldn’t bring this window forward.")
         case .dismiss:
+            // Recheck even when the selection predates a rule or a title change.
+            guard owner.exclusion(for: window, rules: applicable) == nil else { return protected }
             // The handle identifies the window. Terminals, players and web pages
             // change their titles all the time without being used.
             guard window.canClose,
@@ -199,6 +251,9 @@ final class Inventory<Window: WindowHandle> {
             guard let next = wait(0.5, for: {
                 Window.windows(of: pid)?.first { !known.contains($0) && $0.position == position }
             }) else { return true }
+            // A protected native tab can first appear halfway through closing
+            // a group. Never press its button, even if it has no history yet.
+            guard owner.exclusion(for: next, rules: rules(for: owner)) == nil else { return false }
             if let info = owner.windows[next], !include(info.activity) { return false }
             known.append(next)
             front = next
@@ -218,6 +273,7 @@ final class Inventory<Window: WindowHandle> {
 
 final class Monitor: ObservableObject {
     @Published private(set) var entries: [Entry] = []
+    @Published private(set) var exclusions: [Exclusion]
     @Published private(set) var trusted = AXIsProcessTrusted()
     @Published private(set) var refreshing = false
     @Published private(set) var acting = false
@@ -226,11 +282,15 @@ final class Monitor: ObservableObject {
 
     let started: Date
 
-    init(started: Date = Date()) { self.started = started }
+    init(started: Date = Date(), exclusions: [Exclusion] = Exclusion.load()) {
+        self.started = started
+        self.exclusions = exclusions
+        inventory = Inventory(exclusions: exclusions)
+    }
 
     private static let settling: TimeInterval = 0.3
     private let queue = DispatchQueue(label: "WindowShelf.activity", qos: .utility)
-    private let inventory = Inventory<LiveWindow>()
+    private let inventory: Inventory<LiveWindow>
     private var input = InputSample(start: Date())
     private var timer: Timer?
     private var busy = false
@@ -252,6 +312,27 @@ final class Monitor: ObservableObject {
         timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    func exclude(_ entry: Entry, scope: Scope) {
+        let rule = Exclusion(entry: entry, scope: scope)
+        guard !exclusions.contains(where: { $0.appKey == rule.appKey && $0.windowTitle == rule.windowTitle }) else { return }
+        updateExclusions(exclusions + [rule], pinning: scope == .windows ? entry : nil)
+    }
+
+    func remove(_ rule: Exclusion) {
+        updateExclusions(exclusions.filter { $0.id != rule.id })
+    }
+
+    private func updateExclusions(_ rules: [Exclusion], pinning entry: Entry? = nil) {
+        guard !acting else { return }
+        do { try Exclusion.save(rules) } catch {
+            self.error = "Couldn’t save the exclusions."
+            return
+        }
+        exclusions = rules
+        queue.async { [inventory] in inventory.setExclusions(rules, pinning: entry) }
+        refresh()
     }
 
     func requestAccess() {

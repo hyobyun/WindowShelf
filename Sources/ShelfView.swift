@@ -10,6 +10,8 @@ struct ShelfView: View {
     @AppStorage("closeAfterMinutes") private var closeAfterMinutes = CloseThreshold.defaultMinutes
     @State private var review: CloseReview?
     @State private var customizing = false
+    @State private var managing = false
+    @State private var savingWindow: Entry?
     @FocusState private var searching: Bool
 
     private var rows: [Entry] {
@@ -41,7 +43,12 @@ struct ShelfView: View {
                             ForEach(items) { item in
                                 ShelfRow(item: item, now: monitor.now,
                                          show: { monitor.perform(.show, on: item) },
-                                         dismiss: { confirming = item })
+                                         dismiss: { confirming = item },
+                                         appRule: monitor.exclusions.first { $0.appKey == item.appKey && $0.windowTitle == nil },
+                                         saveWindow: { savingWindow = item },
+                                         saveApp: { monitor.exclude(item, scope: .apps) },
+                                         remove: monitor.remove,
+                                         manage: { managing = true })
                                     .disabled(monitor.acting)
                                 Divider().padding(.leading, 68)
                             }
@@ -58,6 +65,17 @@ struct ShelfView: View {
             CloseReviewView(review: snapshot) { selection in
                 monitor.close(snapshot, selected: selection)
             }
+        }
+        .sheet(isPresented: $managing) {
+            ExclusionsView(monitor: monitor)
+        }
+        .alert("Always exclude this window?",
+               isPresented: Binding(get: { savingWindow != nil }, set: { if !$0 { savingWindow = nil } }),
+               presenting: savingWindow) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Always Exclude") { monitor.exclude(item, scope: .windows) }
+        } message: { item in
+            Text("WindowShelf will save “\(item.title)” on this Mac. It will protect this open window if its title changes, and any window in \(item.appName) with this exact title. This also disables Quit for \(item.appName) in WindowShelf.")
         }
         .sheet(isPresented: $customizing) {
             ThresholdEditor(current: threshold) { closeAfterMinutes = $0.minutes }
@@ -90,6 +108,11 @@ struct ShelfView: View {
                 ForEach(Scope.allCases) { Text($0.rawValue).tag($0) }
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: 176)
+            Button { managing = true } label: {
+                Label("Exclusions", systemImage: "shield")
+            }
+            .disabled(monitor.acting)
+            .help("Manage apps and windows that WindowShelf will never close")
             Spacer(minLength: 0)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -174,11 +197,14 @@ struct ShelfView: View {
             Image(systemName: "macwindow.badge.plus")
                 .font(.system(size: 42, weight: .light)).foregroundStyle(Color.accentColor)
             Text("See individual windows").font(.title2.bold())
-            Text("Allow WindowShelf in Privacy & Security → Accessibility so it can list, show and close windows. Window titles and activity stay in memory on this Mac.")
+            Text("Allow WindowShelf in Privacy & Security → Accessibility so it can list, show and close windows. Only titles you choose to exclude are saved on this Mac.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 .frame(maxWidth: 390).fixedSize(horizontal: false, vertical: true)
             Button("Open Accessibility Settings", action: monitor.requestAccess)
                 .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
+            Text("Already enabled after an update? Remove the old entry with − and add this copy again with +.")
+                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .frame(maxWidth: 350).fixedSize(horizontal: false, vertical: true)
             Button("View apps without access") { scope = .apps }.buttonStyle(.link)
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -232,6 +258,11 @@ private struct ShelfRow: View {
     let now: Date
     let show: () -> Void
     let dismiss: () -> Void
+    let appRule: Exclusion?
+    let saveWindow: () -> Void
+    let saveApp: () -> Void
+    let remove: (Exclusion) -> Void
+    let manage: () -> Void
     @State private var hovered = false
 
     var body: some View {
@@ -246,19 +277,56 @@ private struct ShelfRow: View {
                 .monospacedDigit().foregroundStyle(.secondary)
                 .help(item.activity.detail).accessibilityLabel(item.activity.detail)
                 .fixedSize()
+            protectionMenu
             Button("Show", action: show)
                 .accessibilityLabel("Show \(item.title)")
             Button(action: dismiss) {
                 Text(item.scope == .windows ? "Close…" : "Quit…").frame(width: 52)
             }
-            .disabled(!item.canDismiss)
-            .help(item.canDismiss ? (item.scope == .windows ? "Close this window" : "Quit the entire app")
-                  : (item.scope == .windows ? "This window has no available close button" : "Finder stays open"))
+            .disabled(!item.allowsDismiss)
+            .help(dismissHelp)
             .accessibilityLabel(item.scope == .windows ? "Close \(item.title)" : "Quit \(item.title)")
         }
         .padding(.horizontal, 20).frame(height: 60)
         .background(hovered ? Color.primary.opacity(0.04) : .clear)
         .onHover { hovered = $0 }
+    }
+
+    private var dismissHelp: String {
+        if let rule = item.exclusion {
+            if rule.windowTitle == nil { return "\(item.appName) and all its windows are excluded." }
+            if item.scope == .apps { return "Quit is disabled while this app has window exclusions." }
+            return "This window is excluded from closing."
+        }
+        if !item.canDismiss { return item.scope == .windows ? "This window has no available close button" : "Finder stays open" }
+        return item.scope == .windows ? "Close this window" : "Quit the entire app"
+    }
+
+    private var protectionMenu: some View {
+        let protected = item.exclusion != nil
+        return Menu {
+            if item.scope == .windows {
+                if let rule = item.exclusion, rule.windowTitle != nil {
+                    Button("Remove Window Exclusion") { remove(rule) }
+                } else {
+                    Button("Always Exclude This Window…", action: saveWindow)
+                }
+            }
+            if let appRule {
+                Button("Remove App Exclusion for \(item.appName)") { remove(appRule) }
+            } else {
+                Button("Always Exclude \(item.appName)", action: saveApp)
+            }
+            Divider()
+            Button("Manage Exclusions…", action: manage)
+        } label: {
+            Image(systemName: protected ? "shield.fill" : "shield")
+                .foregroundStyle(protected ? Color.accentColor : Color.secondary)
+                .frame(width: 20, height: 24)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel(protected ? "Excluded. Manage protection for \(item.title)" : "Exclude \(item.title) from closing")
+        .help(protected ? dismissHelp : "Always exclude this app or window from closing")
     }
 }
 
@@ -372,5 +440,52 @@ struct CloseReviewView: View {
             }
         }
         .padding(22).frame(width: 540)
+    }
+}
+
+struct ExclusionsView: View {
+    @ObservedObject var monitor: Monitor
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Exclusions", systemImage: "shield.fill").font(.title3.bold())
+            Text("Use the shield on a row to keep an app or window open. WindowShelf skips excluded windows and won’t quit an app with any exclusions.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if monitor.exclusions.isEmpty {
+                Text("No exclusions yet")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 92)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(monitor.exclusions) { rule in
+                            HStack(spacing: 12) {
+                                Image(systemName: rule.windowTitle == nil ? "app" : "macwindow")
+                                    .foregroundStyle(Color.accentColor).frame(width: 20)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(rule.windowTitle ?? rule.appName)
+                                        .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                        .help(rule.windowTitle ?? rule.appName)
+                                    Text(rule.windowTitle == nil ? "All windows" : "\(rule.appName) · Exact title")
+                                        .font(.callout).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Remove") { monitor.remove(rule) }
+                                    .accessibilityLabel("Remove exclusion for \(rule.windowTitle ?? rule.appName)")
+                            }
+                            .padding(.horizontal, 12).frame(height: 54)
+                            Divider()
+                        }
+                    }
+                }
+                .frame(height: min(275, CGFloat(monitor.exclusions.count) * 55))
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22).frame(width: 510)
     }
 }

@@ -59,6 +59,38 @@ struct Activity: Equatable {
     }
 }
 
+// Only titles explicitly chosen for an exclusion are saved. A bundle ID
+// survives app updates and moves. Unbundled apps fall back to path or name.
+struct Exclusion: Identifiable, Codable, Equatable {
+    let id: UUID
+    let appKey: String
+    let appName: String
+    let windowTitle: String?
+
+    init(entry: Entry, scope: Scope) {
+        id = UUID()
+        appKey = entry.appKey
+        appName = entry.appName
+        windowTitle = scope == .windows ? entry.windowTitle : nil
+    }
+
+    static func key(bundleID: String?, url: URL?, name: String) -> String {
+        if let bundleID, !bundleID.isEmpty { return "bundle/" + bundleID }
+        if let url { return "path/" + url.standardizedFileURL.path }
+        return "name/" + name
+    }
+
+    private static let storageKey = "windowShelfExclusions"
+    static func load(from defaults: UserDefaults = .standard) -> [Self] {
+        guard let data = defaults.data(forKey: storageKey) else { return [] }
+        return (try? PropertyListDecoder().decode([Self].self, from: data)) ?? []
+    }
+
+    static func save(_ rules: [Self], to defaults: UserDefaults = .standard) throws {
+        defaults.set(try PropertyListEncoder().encode(rules), forKey: storageKey)
+    }
+}
+
 struct Entry: Identifiable, Equatable {
     let id: UUID
     let owner: UUID
@@ -69,6 +101,11 @@ struct Entry: Identifiable, Equatable {
     let windowCount: Int?
     let canDismiss: Bool
     let activity: Activity
+
+    var bundleID: String?
+    var exclusion: Exclusion?
+    var appKey: String { Exclusion.key(bundleID: bundleID, url: appURL, name: appName) }
+    var allowsDismiss: Bool { canDismiss && exclusion == nil }
 
     var scope: Scope { windowTitle == nil ? .apps : .windows }
     var title: String { windowTitle ?? appName }
@@ -159,7 +196,7 @@ struct CloseThreshold: Equatable {
     }
 
     func includes(_ entry: Entry, at now: Date) -> Bool {
-        entry.scope == .windows && entry.canDismiss && includes(entry.activity, at: now)
+        entry.scope == .windows && entry.allowsDismiss && includes(entry.activity, at: now)
     }
 }
 

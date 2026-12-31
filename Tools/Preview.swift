@@ -14,22 +14,30 @@ enum Preview {
             ("Safari", "National Park Service", 2700, true, "/Applications/Safari.app"),
             ("TextEdit", "Meeting notes.txt", 30, true, "/System/Applications/TextEdit.app")
         ]
-        for (name, trusted, dark) in [("windows", true, false), ("dark", true, true), ("onboarding", false, false), ("review", true, false)] {
-            let monitor = Monitor(started: Date().addingTimeInterval(-4 * 86400))
-            let entries = sample.map { app, title, seconds, used, path in
-                let date = monitor.now.addingTimeInterval(TimeInterval(-seconds))
+        for (name, trusted, dark) in [("windows", true, false), ("dark", true, true), ("onboarding", false, false), ("review", true, false), ("exclusions", true, false)] {
+            let now = Date()
+            var entries = sample.map { app, title, seconds, used, path in
+                let date = now.addingTimeInterval(TimeInterval(-seconds))
                 var activity = Activity(firstSeen: date)
                 if used { activity.record(date) }
                 return Entry(id: UUID(), owner: UUID(), appName: app, appURL: URL(fileURLWithPath: path),
                              windowTitle: title, minimized: app == "Notes", windowCount: nil,
                              canDismiss: true, activity: activity)
             }
+            let rules = [Exclusion(entry: entries[2], scope: .apps), Exclusion(entry: entries[4], scope: .windows)]
+            entries[2].exclusion = rules[0]
+            entries[4].exclusion = rules[1]
+            let monitor = Monitor(started: now.addingTimeInterval(-4 * 86400), exclusions: rules)
             monitor.preview(entries, trusted: trusted)
             let review = CloseReview(visible: entries, threshold: CloseThreshold(minutes: 1440), date: monitor.now)
-            let content = name == "review" ? AnyView(CloseReviewView(review: review) { _ in })
-                                           : AnyView(ShelfView(monitor: monitor))
+            let content: AnyView
+            switch name {
+            case "review": content = AnyView(CloseReviewView(review: review) { _ in })
+            case "exclusions": content = AnyView(ExclusionsView(monitor: monitor))
+            default: content = AnyView(ShelfView(monitor: monitor))
+            }
             let host = NSHostingView(rootView: content.background(Color(nsColor: .windowBackgroundColor)))
-            let size = name == "review" ? host.fittingSize : NSSize(width: 760, height: 520)
+            let size = ["review", "exclusions"].contains(name) ? host.fittingSize : NSSize(width: 760, height: 520)
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.titled], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
