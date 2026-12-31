@@ -5,6 +5,7 @@ import ApplicationServices
 protocol WindowHandle: Hashable {
     static func windows(of pid: pid_t) -> [Self]?
     static func focusedWindow(of pid: pid_t) -> Self?
+    var exists: Bool { get }
     var title: String { get }
     var isMinimized: Bool { get }
     var canClose: Bool { get }
@@ -41,6 +42,12 @@ struct LiveWindow: WindowHandle {
         let app = AXUIElementCreateApplication(pid)
         guard let window = child(app, kAXFocusedWindowAttribute), window != app else { return nil }
         return LiveWindow(element: window)
+    }
+
+    // Only a closed window is invalid. A slow app or another desktop is not.
+    var exists: Bool {
+        var role: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) != .invalidUIElement
     }
 
     var title: String {

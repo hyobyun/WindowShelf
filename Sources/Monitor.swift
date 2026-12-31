@@ -5,6 +5,7 @@ import CoreGraphics
 private struct WindowRecord {
     let id = UUID()
     var activity: Activity
+    var listed = true
 }
 
 private final class AppRecord<Window: WindowHandle> {
@@ -39,20 +40,28 @@ private final class AppRecord<Window: WindowHandle> {
         var live: [Window: WindowRecord] = [:]
         for window in current {
             live[window] = windows[window] ?? WindowRecord(activity: .init(firstSeen: now))
+            live[window]?.listed = true
+        }
+        // Apps leave out windows on other desktops and tabs behind the front one.
+        // Keep their history until they close, but don't show them or act on them.
+        for (window, info) in windows where live[window] == nil && window.exists {
+            live[window] = info
+            live[window]?.listed = false
         }
         windows = live
     }
 
     func entries() -> [Entry] {
+        let listed = windows.filter(\.value.listed)
         let name = app.localizedName ?? app.bundleIdentifier ?? "Application"
         let summary = Entry(
             id: id, owner: id, appName: name, appURL: app.bundleURL,
             windowTitle: nil, minimized: false,
-            windowCount: hasWindowList ? windows.count : nil,
+            windowCount: hasWindowList ? listed.count : nil,
             canDismiss: canQuit, activity: activity
         )
         guard hasWindowList else { return [summary] }
-        return [summary] + windows.map { window, info in
+        return [summary] + listed.map { window, info in
             Entry(
                 id: info.id, owner: id, appName: name, appURL: app.bundleURL,
                 windowTitle: window.title, minimized: window.isMinimized,

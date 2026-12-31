@@ -12,6 +12,7 @@ private struct TestWindow: WindowHandle {
         return MainActor.assumeIsolated { fixtures?.filter { $0.window.isVisible } }
     }
     static func focusedWindow(of pid: pid_t) -> TestWindow? { focused }
+    var exists: Bool { MainActor.assumeIsolated { window.isVisible } }
     var title: String { MainActor.assumeIsolated { window.title } }
     var isMinimized: Bool { MainActor.assumeIsolated { window.isMiniaturized } }
     var canClose: Bool { MainActor.assumeIsolated { window.standardWindowButton(.closeButton)?.isEnabled == true } }
@@ -79,10 +80,51 @@ enum WindowTests {
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, stale targets and exact close")
+                testUnlisted()
                 testBatch()
             }
         }
         application.run()
+    }
+
+    // Open windows leave the list while another desktop or tab is in front.
+    @MainActor private static func testUnlisted() {
+        let here = makeWindow(), away = makeWindow()
+        away.window.title = "Away"
+        let inventory = Inventory<TestWindow>()
+        let app = NSRunningApplication.current
+        let start = Date().addingTimeInterval(-90000)
+        func scan(_ listed: [TestWindow], after seconds: TimeInterval) -> [Entry] {
+            TestWindow.fixtures = listed
+            return inventory.scan([app], at: start.addingTimeInterval(seconds), trusted: true, display: true)!
+        }
+        func find(_ entries: [Entry]) -> Entry? { entries.first { $0.title == "Away" } }
+        let before = find(scan([here, away], after: 0))!
+        let without = scan([here], after: 60)
+        precondition(find(without) == nil && without.first { $0.scope == .apps }?.windowCount == 1)
+        precondition(inventory.perform(.dismiss, on: before, trusted: true).error != nil)
+        precondition(!inventory.closeReviewed(before, threshold: CloseThreshold(minutes: 60), at: Date(), trusted: true))
+        precondition(away.window.isVisible)
+        let after = find(scan([here, away], after: 120))!
+        precondition(after.id == before.id && after.activity == before.activity)
+
+        // Use on another desktop counts before the next scan lists the window.
+        _ = scan([here], after: 180)
+        TestWindow.focused = away
+        let use = start.addingTimeInterval(200)
+        inventory.record(app, event: use, trusted: true)
+        TestWindow.focused = nil
+        let used = find(scan([here, away], after: 240))!
+        precondition(used.id == before.id && used.activity.firstSeen == start && used.activity.lastUsed == use)
+
+        // A closed window is forgotten, even if the app shows the same object again.
+        _ = scan([here], after: 300)
+        away.window.close()
+        _ = scan([here], after: 360)
+        away.window.orderBack(nil)
+        precondition(find(scan([here, away], after: 420))!.id != before.id)
+        for fixture in [here, away] { fixture.window.close() }
+        print("PASS  History of windows on another desktop, use before the next scan, and closed windows forgotten")
     }
 
     @MainActor private static func testBatch() {

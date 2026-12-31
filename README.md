@@ -38,7 +38,7 @@ A macOS menu bar app that puts your least recently used windows first. Find the 
 
 WindowShelf samples [time since keyboard, click, drag and scroll events](https://developer.apple.com/documentation/coregraphics/cgeventsource/secondssincelasteventtype%28_%3Aeventtype%3A%29) about once a second. When new input occurs, it credits the frontmost regular app and its focused window. Moving the pointer alone doesn't count. Background scrolling, very quick focus changes, slow apps and long periods spent reading can make the time approximate. The app refreshes the window list every six seconds with the panel open and every thirty seconds in the background.
 
-Only windows that apps expose through macOS Accessibility can appear. Some apps or Spaces may hide windows or omit their close buttons. Browser tabs share a window's history. WindowShelf keeps separate identities for windows with matching titles and checks the live target again before closing.
+Only windows that apps expose through macOS Accessibility can appear. Apps leave out windows on other desktops and tabs behind the front one of a window with native macOS tabs. WindowShelf keeps their history and lists them again when you switch to them, unless the app builds the window anew, as Finder may do for its tabs. Some apps hide windows or omit their close buttons. Browser tabs share a window's history. WindowShelf keeps separate identities for windows with matching titles and checks the live target again before closing.
 
 ### Privacy
 
@@ -67,7 +67,7 @@ The build targets the current Mac's architecture. Run `./package.sh` to build an
 
 ## Verification
 
-Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, stale handles, and permission loss. AppKit tests exercise single and bulk close actions on disposable windows, including selection changes, new windows and activity during review. A separate test requests normal termination of its own child app. Tests need no access to your apps.
+Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, windows on other desktops, stale handles, and permission loss. AppKit tests exercise single and bulk close actions on disposable windows, including selection changes, new windows and activity during review. A separate test requests normal termination of its own child app. Tests need no access to your apps.
 
 Run `./preview.sh` to render the panel in light and dark mode using sample data in `.build/`.
 
