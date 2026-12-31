@@ -76,7 +76,7 @@ struct ShelfView: View {
             if item.scope == .apps {
                 Text("This asks \(item.appName) to quit, including all of its windows. Check for unsaved work.")
             } else {
-                Text("“\(item.title)” in \(item.appName)\n\nThe app may ask you to save changes.")
+                Text("“\(item.title)” in \(item.appName)\n\nIf it has tabs, they all close. The app may ask you to save changes.")
             }
         }
         .alert("WindowShelf", isPresented: Binding(get: { monitor.error != nil }, set: { if !$0 { monitor.error = nil } })) {
@@ -331,7 +331,7 @@ struct CloseReviewView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Close windows idle longer than \(review.threshold.label)?").font(.title3.bold())
-            Text("Uncheck windows you want to keep. Closing a browser window can close all its tabs. Apps may ask you to save changes.")
+            Text("Uncheck windows you want to keep. Closing a window closes all its tabs. Apps may ask you to save changes.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 LazyVStack(spacing: 0) {

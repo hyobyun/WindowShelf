@@ -5,9 +5,12 @@ import ApplicationServices
 protocol WindowHandle: Hashable {
     static func windows(of pid: pid_t) -> [Self]?
     static func focusedWindow(of pid: pid_t) -> Self?
+    var exists: Bool { get }
     var title: String { get }
     var isMinimized: Bool { get }
     var canClose: Bool { get }
+    var tabCount: Int { get }
+    var position: CGPoint? { get }
     func pressClose() -> Bool
     func raise() -> Bool
 }
@@ -31,6 +34,10 @@ struct LiveWindow: WindowHandle {
         return (result as! AXUIElement)
     }
 
+    private static func children(_ object: AXUIElement) -> [AXUIElement] {
+        value(object, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+
     static func windows(of pid: pid_t) -> [LiveWindow]? {
         let app = AXUIElementCreateApplication(pid)
         guard let elements = value(app, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
@@ -41,6 +48,12 @@ struct LiveWindow: WindowHandle {
         let app = AXUIElementCreateApplication(pid)
         guard let window = child(app, kAXFocusedWindowAttribute), window != app else { return nil }
         return LiveWindow(element: window)
+    }
+
+    // Only a closed window is invalid. A slow app or another desktop is not.
+    var exists: Bool {
+        var role: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) != .invalidUIElement
     }
 
     var title: String {
@@ -60,6 +73,22 @@ struct LiveWindow: WindowHandle {
     }
 
     var canClose: Bool { closeButton != nil }
+
+    // The bar with native tabs is a direct child of the window. An app's own tab
+    // bar can look the same. Reading it takes many requests, so only do it to close.
+    var tabCount: Int {
+        let bars = Self.children(element).filter { Self.value($0, kAXRoleAttribute) as? String == kAXTabGroupRole }
+        let tabs = bars.flatMap(Self.children).filter {
+            Self.value($0, kAXSubroleAttribute) as? String == NSAccessibility.Subrole.tabButtonSubrole.rawValue
+        }
+        return max(1, tabs.count)
+    }
+
+    var position: CGPoint? {
+        guard let value = Self.value(element, kAXPositionAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        return AXValueGetValue(value as! AXValue, .cgPoint, &point) ? point : nil
+    }
 
     func pressClose() -> Bool {
         guard let button = closeButton else { return false }

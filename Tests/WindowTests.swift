@@ -6,15 +6,29 @@ private struct TestWindow: WindowHandle {
     let window: NSWindow
     static var fixtures: [TestWindow]?
     static var focused: TestWindow?
+    static var minimized = false // which lists every tab, not just the front one
 
     static func windows(of pid: pid_t) -> [TestWindow]? {
         precondition(pid == getpid())
-        return MainActor.assumeIsolated { fixtures?.filter { $0.window.isVisible } }
+        return MainActor.assumeIsolated { fixtures?.filter { $0.window.isVisible || (minimized && $0.exists) } }
     }
     static func focusedWindow(of pid: pid_t) -> TestWindow? { focused }
+    var exists: Bool { MainActor.assumeIsolated { window.isVisible || window.tabbedWindows != nil } }
     var title: String { MainActor.assumeIsolated { window.title } }
-    var isMinimized: Bool { MainActor.assumeIsolated { window.isMiniaturized } }
+    var isMinimized: Bool { Self.minimized }
     var canClose: Bool { MainActor.assumeIsolated { window.standardWindowButton(.closeButton)?.isEnabled == true } }
+    // The tab bar as AppKit offers it to other apps.
+    var tabCount: Int {
+        MainActor.assumeIsolated {
+            let bars = Self.children(window).filter { $0.accessibilityRole() == .tabGroup }
+            return max(1, bars.flatMap(Self.children).filter { $0.accessibilitySubrole() == .tabButtonSubrole }.count)
+        }
+    }
+    @MainActor private static func children(_ item: NSAccessibilityProtocol) -> [NSAccessibilityProtocol] {
+        (item.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityProtocol }
+    }
+    var position: CGPoint? { MainActor.assumeIsolated { CGPoint(x: window.frame.minX, y: window.frame.maxY) } }
+    // Like a press through Accessibility, this leaves the tabs behind it open.
     func pressClose() -> Bool {
         MainActor.assumeIsolated {
             guard let button = window.standardWindowButton(.closeButton) else { return false }
@@ -63,11 +77,12 @@ enum WindowTests {
             let renamed = scan().first { $0.title == "Changed" }!
             precondition(ids.contains(renamed.id))
             precondition(renamed.activity.lastUsed == use)
+            // The earlier title still means the same window, not its namesake.
             let previous = windows.first { $0.id == renamed.id }!
-            precondition(monitor.perform(.dismiss, on: previous, trusted: true).error != nil)
-            precondition(monitor.perform(.dismiss, on: renamed, trusted: false).error != nil)
+            precondition(previous.title == "Duplicate")
+            precondition(monitor.perform(.dismiss, on: previous, trusted: false).error != nil)
             precondition(scan().count == 3)
-            precondition(monitor.perform(.dismiss, on: renamed, trusted: true).error == nil)
+            precondition(monitor.perform(.dismiss, on: previous, trusted: true).error == nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 let remaining = scan().filter { $0.scope == .windows }
                 precondition(remaining.count == 1 && remaining.first?.title == "Duplicate")
@@ -78,11 +93,180 @@ enum WindowTests {
                 precondition(monitor.perform(.show, on: remaining[0], trusted: true).error != nil)
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
-                print("PASS  AppKit windows, duplicate titles, focus, stable identity, stale targets and exact close")
+                print("PASS  AppKit windows, duplicate titles, focus, stable identity, changed titles, stale targets and exact close")
+                testUnlisted()
+                testHandover()
+                testTabs()
                 testBatch()
             }
         }
         application.run()
+    }
+
+    // Open windows leave the list while another desktop or tab is in front.
+    @MainActor private static func testUnlisted() {
+        let here = makeWindow(), away = makeWindow()
+        away.window.title = "Away"
+        let inventory = Inventory<TestWindow>()
+        let app = NSRunningApplication.current
+        let start = Date().addingTimeInterval(-90000)
+        func scan(_ listed: [TestWindow], after seconds: TimeInterval) -> [Entry] {
+            TestWindow.fixtures = listed
+            return inventory.scan([app], at: start.addingTimeInterval(seconds), trusted: true, display: true)!
+        }
+        func find(_ entries: [Entry]) -> Entry? { entries.first { $0.title == "Away" } }
+        let before = find(scan([here, away], after: 0))!
+        let without = scan([here], after: 60)
+        precondition(find(without) == nil && without.first { $0.scope == .apps }?.windowCount == 1)
+        precondition(inventory.perform(.dismiss, on: before, trusted: true).error != nil)
+        precondition(!inventory.closeReviewed(before, threshold: CloseThreshold(minutes: 60), at: Date(), trusted: true))
+        precondition(away.window.isVisible)
+        let after = find(scan([here, away], after: 120))!
+        precondition(after.id == before.id && after.activity == before.activity)
+
+        // Use on another desktop counts before the next scan lists the window.
+        _ = scan([here], after: 180)
+        TestWindow.focused = away
+        let use = start.addingTimeInterval(200)
+        inventory.record(app, event: use, trusted: true)
+        TestWindow.focused = nil
+        let used = find(scan([here, away], after: 240))!
+        precondition(used.id == before.id && used.activity.firstSeen == start && used.activity.lastUsed == use)
+
+        // A closed window is forgotten, even if the app shows the same object again.
+        _ = scan([here], after: 300)
+        away.window.close()
+        _ = scan([here], after: 360)
+        away.window.orderBack(nil)
+        precondition(find(scan([here, away], after: 420))!.id != before.id)
+        for fixture in [here, away] { fixture.window.close() }
+        print("PASS  History of windows on another desktop, use before the next scan, and closed windows forgotten")
+    }
+
+    // Closing the window in front is not use of the one behind it.
+    @MainActor private static func testHandover() {
+        let front = makeWindow(), behind = makeWindow(), other = makeWindow()
+        front.window.title = "Front"
+        behind.window.title = "Behind"
+        other.window.title = "Other"
+        TestWindow.fixtures = [front, behind, other]
+        let inventory = Inventory<TestWindow>()
+        let app = NSRunningApplication.current
+        let start = Date().addingTimeInterval(-100)
+        func entry(_ title: String?) -> Entry {
+            inventory.scan([app], at: start, trusted: true, display: true)!.first { $0.windowTitle == title }!
+        }
+        func input(at seconds: TimeInterval, in window: TestWindow?) -> Date {
+            TestWindow.focused = window
+            let date = start.addingTimeInterval(seconds)
+            inventory.record(app, event: date, trusted: true)
+            return date
+        }
+        _ = entry(nil)
+        let click = input(at: 10, in: front)
+        precondition(entry("Front").activity.lastUsed == click)
+        front.window.close()
+        let commandW = input(at: 20, in: behind)
+        precondition(entry("Behind").activity.lastUsed == nil && entry(nil).activity.lastUsed == commandW)
+        let typing = input(at: 30, in: behind)
+        precondition(entry("Behind").activity.lastUsed == typing)
+
+        // Going to another window while this one stays open is use of that window.
+        let choice = input(at: 40, in: other)
+        precondition(entry("Other").activity.lastUsed == choice)
+
+        // A look without input counts for nothing, but it notes what has the focus.
+        TestWindow.focused = behind
+        inventory.record(app, event: nil, trusted: true)
+        precondition(entry("Behind").activity.lastUsed == typing)
+        behind.window.close()
+        _ = input(at: 50, in: other)
+        precondition(entry("Other").activity.lastUsed == choice)
+
+        // Closing a window from WindowShelf and then clicking another is a choice too.
+        let last = makeWindow()
+        last.window.title = "Last"
+        TestWindow.fixtures?.append(last)
+        _ = input(at: 60, in: other)
+        inventory.record(nil, event: nil, trusted: true)
+        other.window.close()
+        let next = input(at: 70, in: last)
+        precondition(entry("Last").activity.lastUsed == next)
+        TestWindow.focused = nil
+        last.window.close()
+        print("PASS  Input credited to chosen windows, but not to a window uncovered by closing another")
+    }
+
+    // All windows here are in the same place, so only the right ones may close.
+    @MainActor private static func testTabs() {
+        final class Unsaved: NSObject, NSWindowDelegate {
+            func windowShouldClose(_ sender: NSWindow) -> Bool { false }
+        }
+        let inventory = Inventory<TestWindow>()
+        let other = makeWindow()
+        func makeTabs() -> [TestWindow] {
+            let tabs = [makeWindow(), makeWindow(), makeWindow()]
+            for tab in tabs.dropFirst() {
+                tab.window.orderOut(nil)
+                tabs[0].window.addTabbedWindow(tab.window, ordered: .above)
+            }
+            precondition(tabs.map(\.window.isVisible) == [true, false, false] && tabs[0].tabCount == 3)
+            return tabs
+        }
+        func rows(_ windows: [TestWindow], seen date: Date = Date()) -> [Entry] {
+            TestWindow.fixtures = windows + [other]
+            for (index, fixture) in windows.enumerated() { fixture.window.title = "Row \(index)" }
+            let entries = inventory.scan([.current], at: date, trusted: true, display: true)!
+            return entries.filter { $0.title.hasPrefix("Row") }.sorted { $0.title < $1.title }
+        }
+        func close(_ entry: Entry) -> Bool { inventory.perform(.dismiss, on: entry, trusted: true).error == nil }
+
+        let tabs = makeTabs(), front = rows(tabs)
+        precondition(front.map(\.title) == ["Row 0"] && close(front[0]))
+        precondition(!tabs.contains(where: \.exists) && other.window.isVisible)
+
+        // A tab that stays open keeps those behind it.
+        let unsaved = Unsaved(), mixed = makeTabs()
+        for tab in mixed.dropFirst() { tab.window.delegate = unsaved }
+        precondition(!close(rows(mixed)[0]) && mixed.map(\.exists) == [false, true, true])
+        for tab in mixed.dropFirst() { tab.window.close() }
+
+        // A bulk close keeps a tab that was used since the cutoff.
+        let recent = makeTabs(), idle = rows(recent, seen: Date().addingTimeInterval(-90000))[0]
+        for tab in recent.dropFirst() {
+            TestWindow.focused = tab
+            inventory.record(.current, event: Date().addingTimeInterval(-300), trusted: true)
+        }
+        TestWindow.focused = nil
+        precondition(!inventory.closeReviewed(idle, threshold: CloseThreshold(minutes: 1440), at: Date(), trusted: true))
+        precondition(recent.map(\.exists) == [false, true, true])
+        for tab in recent.dropFirst() { tab.window.close() }
+
+        // A minimized window has a row for each tab. Closing one brings the window
+        // back, and then the others have to wait until they are in front.
+        let separate = makeTabs()
+        TestWindow.minimized = true
+        let each = rows(separate)
+        TestWindow.minimized = false
+        precondition(each.count == 3 && close(each[0]) && separate.map(\.exists) == [false, true, true])
+        let shown = separate.firstIndex(where: \.window.isVisible)!, waiting = 3 - shown
+        precondition(!close(each[waiting]) && close(each[shown]) && separate[waiting].exists)
+        precondition(close(each[waiting]) && !separate.contains(where: \.exists) && other.window.isVisible)
+
+        // An app's own tab bar can look the same, but its window closes at once.
+        let custom = makeWindow(), bar = NSView()
+        bar.setAccessibilityElement(true)
+        bar.setAccessibilityRole(.tabGroup)
+        bar.setAccessibilityChildren((1...3).map { _ in
+            let tab = NSAccessibilityElement()
+            tab.setAccessibilitySubrole(.tabButtonSubrole)
+            return tab
+        })
+        custom.window.contentView?.addSubview(bar)
+        precondition(custom.tabCount == 3 && close(rows([custom])[0]))
+        precondition(!custom.window.isVisible && other.window.isVisible)
+        other.window.close()
+        print("PASS  Closing all native tabs of a window, except recently used ones, stopping at an open one, minimized windows, and custom tab bars")
     }
 
     @MainActor private static func testBatch() {
@@ -112,14 +296,14 @@ enum WindowTests {
         gone.window.close()
         let selection = Set(review.candidates.filter { $0.title != keep.title }.map(\.id))
         let sent = review.selected(selection).filter { attempt($0) }
-        precondition(Set(sent.map(\.title)) == [one.title, two.title])
+        precondition(Set(sent.map(\.title)) == [one.title, two.title, "Fixture 4"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            precondition(!one.window.isVisible && !two.window.isVisible)
-            for kept in [keep, used, changed, newer] {
+            precondition(!one.window.isVisible && !two.window.isVisible && !changed.window.isVisible)
+            for kept in [keep, used, newer] {
                 precondition(kept.window.isVisible)
                 kept.window.close()
             }
-            print("PASS  Bulk close requests for two windows, skipping used, renamed, gone, new and deselected windows")
+            print("PASS  Bulk close requests for three windows, one of them renamed, skipping used, gone, new and deselected windows")
             NSApp.terminate(nil)
         }
     }
