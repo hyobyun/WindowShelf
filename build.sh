@@ -5,6 +5,7 @@ app="dist/WindowShelf.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" .build/WindowShelf.iconset
 plutil -lint Resources/Info.plist
 cp Resources/Info.plist "$app/Contents/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 xcrun swift Tools/Icon.swift .build/WindowShelf.iconset
 iconutil -c icns .build/WindowShelf.iconset -o "$app/Contents/Resources/WindowShelf.icns"
 xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -O -parse-as-library \

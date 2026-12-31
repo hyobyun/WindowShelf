@@ -72,3 +72,7 @@ Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculati
 Run `./preview.sh` to render the panel in light and dark mode using sample data in `.build/`.
 
 To check the cross-app Accessibility integration, open two disposable documents in separate TextEdit windows. Type in each a few seconds apart. In WindowShelf, check their order, use **Show** to verify the target, then choose **Close…** on one. Cancel once and confirm the second time. Check that the other window remains open and that any save prompts are handled by TextEdit.
+
+## License
+
+[MIT License](LICENSE) © 2026 Hyo Byun
