@@ -268,8 +268,9 @@ final class Monitor: ObservableObject {
         let running = scan ? workspace.runningApplications.filter(Self.include) : []
         if scan {
             lastScan = date
-            refreshing = display
             pending = false
+            // Any assignment here redraws the panel, even an equal one while it's closed.
+            if refreshing != display { refreshing = display }
         }
         busy = true
         queue.async { [inventory] in
@@ -278,7 +279,7 @@ final class Monitor: ObservableObject {
             DispatchQueue.main.async {
                 if let result, result != self.entries { self.entries = result }
                 self.busy = false
-                self.refreshing = false
+                if self.refreshing { self.refreshing = false }
                 if self.pending { self.tick() }
             }
         }
