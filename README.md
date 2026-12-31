@@ -42,7 +42,7 @@ Only windows that apps expose through macOS Accessibility can appear. Apps leave
 
 ### Privacy
 
-WindowShelf uses the Accessibility permission to get window identities, titles and controls. This is a broad macOS permission. Grant it only to a build you trust. The app reads input timing without capturing keystrokes, pointer locations, screenshots or document contents. Activity and window titles stay in memory. The close cutoff is stored locally in app preferences. The app has no network requests, analytics or history files.
+WindowShelf uses the Accessibility permission to get window identities, titles and controls. This is a broad macOS permission. Grant it only to a build you trust. `build.sh` signs the app with Apple's hardened runtime, so other programs can't load code into it to use that permission. The app reads input timing without capturing keystrokes, pointer locations, screenshots or document contents. Activity and window titles stay in memory. The close cutoff is stored locally in app preferences. The app has no network requests, analytics or history files.
 
 Tracking starts when WindowShelf launches. Per-window tracking starts once Accessibility access is available. Quitting or restarting clears the history. For tracking after sign-in, you can add WindowShelf to **Open at Login** in System Settings. The app leaves login settings alone.
 

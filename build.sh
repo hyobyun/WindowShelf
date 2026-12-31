@@ -10,6 +10,8 @@ xcrun swift Tools/Icon.swift .build/WindowShelf.iconset
 iconutil -c icns .build/WindowShelf.iconset -o "$app/Contents/Resources/WindowShelf.icns"
 xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -O -parse-as-library \
     Sources/*.swift -o "$app/Contents/MacOS/WindowShelf"
-codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "$app"
+# The hardened runtime keeps other programs from loading code into the app,
+# where it could use the Accessibility permission.
+codesign --force --options runtime --sign "${CODE_SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict --verbose "$app"
 echo "Built $app"
