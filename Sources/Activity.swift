@@ -41,6 +41,15 @@ struct Activity: Equatable {
         max(0, now.timeIntervalSince(reference))
     }
 
+    // Labels, filters and close cutoffs all use whole minutes. A close cutoff
+    // is strict, so going from exactly one minute to just over it matters too.
+    func crossedMinute(from previous: Date, to now: Date) -> Bool {
+        let before = idle(at: previous) / 60
+        let after = idle(at: now) / 60
+        return before.rounded(.down) != after.rounded(.down)
+            || (min(before, after) >= 1 && before.rounded(.up) != after.rounded(.up))
+    }
+
     func label(at now: Date) -> String {
         let seconds = Int(idle(at: now))
         let duration: String
@@ -135,6 +144,24 @@ struct Entry: Identifiable, Equatable {
             if title != .orderedSame { return title == .orderedAscending }
             return a.id.uuidString < b.id.uuidString
         }
+    }
+}
+
+// Input timing and inventory scans share one timer. A visible but unattended
+// panel can advance its clock without re-reading every window's controls.
+struct RefreshSchedule {
+    static let settling: TimeInterval = 0.3
+    static let tolerance = 0.1
+    let scan: Bool
+    let nextSample: TimeInterval
+
+    init(secondsSinceInput age: TimeInterval, sinceScan elapsed: TimeInterval,
+         displaying: Bool, changed: Bool, requested: Bool) {
+        let period: TimeInterval = displaying && (age < 15 || changed) ? 6 : 30
+        scan = requested || elapsed < 0 || elapsed >= period
+        // Leave room for timer tolerance within the three-second freshness limit.
+        let interval: TimeInterval = age < 5 ? 1 : 2.5
+        nextSample = scan ? interval : min(interval, period - elapsed)
     }
 }
 

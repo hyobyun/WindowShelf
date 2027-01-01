@@ -48,9 +48,15 @@ Excluded windows stay out of bulk reviews and have **Close** disabled. WindowShe
 
 **2h ago** means WindowShelf observed activity about two hours ago. **≥ 2h** means WindowShelf has seen that window for two hours without observing any activity in it. Its actual last use could be much earlier. Just-discovered windows start at **Just seen**.
 
-WindowShelf samples [time since keyboard, click, drag and scroll events](https://developer.apple.com/documentation/coregraphics/cgeventsource/secondssincelasteventtype%28_%3Aeventtype%3A%29) about once a second. When new input occurs, it credits the frontmost regular app and its focused window. Moving the pointer alone doesn't count. Neither does input that only uncovers or brings forward a window, such as closing the one in front of it or clicking **Show**. Background scrolling, very quick focus changes, slow apps and long periods spent reading can make the time approximate. The app refreshes the window list every six seconds with the panel open and every thirty seconds in the background.
+WindowShelf samples [time since keyboard, click, drag and scroll events](https://developer.apple.com/documentation/coregraphics/cgeventsource/secondssincelasteventtype%28_%3Aeventtype%3A%29) about once a second during use and every 2.5 seconds after five seconds without input. It credits new input to the frontmost regular app and its focused window. Moving the pointer alone doesn't count. Neither does input that only uncovers or brings forward a window, such as closing the one in front of it or clicking **Show**. Background scrolling, very quick focus changes, slow apps and long periods spent reading can make the time approximate.
 
 Only windows that apps expose through macOS Accessibility can appear. Apps leave out windows on other desktops and tabs behind the front one of a window with native macOS tabs. WindowShelf keeps their history and lists them again when you switch to them, unless the app builds the window anew, as Finder may do for its tabs. A minimized window lists each native tab on its own, and each closes on its own. Some apps hide windows or omit their close buttons. Browser tabs share a window's history. WindowShelf keeps separate identities for windows with matching titles and checks the live target again before closing.
+
+### Background activity
+
+WindowShelf listens for window creation and focus changes when apps support those notifications. The visible list refreshes about every six seconds during use. After 15 seconds without input, it can wait about 30 seconds between scans while the idle labels keep updating. Bringing the panel back or pressing ⌘R refreshes the list right away.
+
+When the panel is closed, minimized or fully covered, WindowShelf skips display details and checks for changes and title exclusions about every 30 seconds. For quiet apps that report new windows, it can wait about two minutes between full window lists. A missed notification can delay discovery until that check. Input sampling and scheduled scans pause while the screens are asleep or the user session is inactive.
 
 ### Privacy
 
@@ -79,7 +85,7 @@ The build targets the current Mac's architecture. Run `./package.sh` to build an
 
 ## Verification
 
-Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, windows on other desktops, stale handles, and permission loss. AppKit tests exercise single and bulk close actions on disposable windows, including native tabs, selection changes, new windows and activity during review. They check that exclusions survive a reload and prevent direct closes, stale bulk requests and app quits. A separate test requests normal termination of its own child app. Tests need no access to your apps.
+Run `./test.sh` in a logged-in macOS desktop session. Tests cover time calculations, filters, sorting, duplicate window titles, changed titles, focus attribution, windows on other desktops, stale handles, and permission loss. They also check sampling intervals, background scan counts, recovery from missing notifications and which window attributes the Apps view reads. AppKit tests exercise single and bulk close actions on disposable windows, including native tabs, selection changes, new windows and activity during review. They check that exclusions survive a reload and prevent direct closes, stale bulk requests and app quits. A separate test requests normal termination of its own child app. Tests need no access to your apps.
 
 Run `./preview.sh` to render the panel in light and dark mode using sample data in `.build/`.
 

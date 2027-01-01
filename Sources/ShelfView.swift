@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ShelfView: View {
     @ObservedObject var monitor: Monitor
-    @State private var scope: Scope = .windows
+    private var scope: Scope { monitor.scope }
     @State private var query = ""
     @State private var idle: IdleFilter = .all
     @State private var oldestFirst = true
@@ -104,7 +104,7 @@ struct ShelfView: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Picker("View", selection: $scope) {
+            Picker("View", selection: $monitor.scope) {
                 ForEach(Scope.allCases) { Text($0.rawValue).tag($0) }
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: 176)
@@ -205,14 +205,14 @@ struct ShelfView: View {
             Text("Already enabled after an update? Remove the old entry with − and add this copy again with +.")
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .frame(maxWidth: 350).fixedSize(horizontal: false, vertical: true)
-            Button("View apps without access") { scope = .apps }.buttonStyle(.link)
+            Button("View apps without access") { monitor.scope = .apps }.buttonStyle(.link)
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder private var empty: some View {
         VStack(spacing: 12) {
-            if monitor.refreshing && monitor.entries.isEmpty {
+            if monitor.refreshing && !monitor.entries.contains(where: { $0.scope == scope }) {
                 ProgressView().controlSize(.small)
                 Text("Checking open apps…")
             } else if idle != .all || !query.isEmpty {

@@ -7,16 +7,24 @@ private struct TestWindow: WindowHandle {
     static var fixtures: [TestWindow]?
     static var focused: TestWindow?
     static var minimized = false // which lists every tab, not just the front one
+    static var lists = 0, titles = 0, buttons = 0
 
     static func windows(of pid: pid_t) -> [TestWindow]? {
         precondition(pid == getpid())
+        lists += 1
         return MainActor.assumeIsolated { fixtures?.filter { $0.window.isVisible || (minimized && $0.exists) } }
     }
     static func focusedWindow(of pid: pid_t) -> TestWindow? { focused }
     var exists: Bool { MainActor.assumeIsolated { window.isVisible || window.tabbedWindows != nil } }
-    var title: String { MainActor.assumeIsolated { window.title } }
+    var title: String {
+        Self.titles += 1
+        return MainActor.assumeIsolated { window.title }
+    }
     var isMinimized: Bool { Self.minimized }
-    var canClose: Bool { MainActor.assumeIsolated { window.standardWindowButton(.closeButton)?.isEnabled == true } }
+    var canClose: Bool {
+        Self.buttons += 1
+        return MainActor.assumeIsolated { window.standardWindowButton(.closeButton)?.isEnabled == true }
+    }
     // The tab bar as AppKit offers it to other apps.
     var tabCount: Int {
         MainActor.assumeIsolated {
@@ -94,6 +102,7 @@ enum WindowTests {
                 precondition(!first.window.isVisible && second.window.isVisible)
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, changed titles, stale targets and exact close")
+                testScanCosts()
                 testExclusions()
                 testUnlisted()
                 testHandover()
@@ -102,6 +111,79 @@ enum WindowTests {
             }
         }
         application.run()
+    }
+
+    @MainActor private static func testScanCosts() {
+        struct Observation: WindowObservation {
+            let reportsCreation: Bool
+            let reportsFocus: Bool
+        }
+        let first = makeWindow(), second = makeWindow()
+        defer {
+            TestWindow.focused = nil
+            first.window.close()
+            second.window.close()
+        }
+        first.window.title = "Keep"
+        TestWindow.fixtures = [first, second]
+        TestWindow.lists = 0
+        TestWindow.titles = 0
+        TestWindow.buttons = 0
+        let start = Date()
+        var observations = 0
+        let inventory = Inventory<TestWindow>(observe: { _ in
+            observations += 1
+            return Observation(reportsCreation: true, reportsFocus: true)
+        })
+        @discardableResult
+        func scan(_ seconds: Double, _ scope: Scope? = nil, changed: Set<pid_t> = [], trusted: Bool = true) -> [Entry]? {
+            inventory.scan([.current], at: start.addingTimeInterval(seconds), trusted: trusted,
+                           display: scope != nil, scope: scope ?? .windows, changed: changed)
+        }
+        precondition(scan(0) == nil && scan(30) == nil && scan(60) == nil && scan(90) == nil)
+        precondition(TestWindow.lists == 1 && observations == 1)
+        scan(120) // Periodic recovery even if no notification arrived.
+        scan(150, changed: [getpid()])
+        TestWindow.focused = first
+        inventory.record(.current, event: start.addingTimeInterval(160), trusted: true)
+        precondition(!inventory.needsFocusPolling)
+        scan(180)
+        precondition(TestWindow.lists == 4)
+        let apps = scan(181, .apps)!
+        precondition(apps.count == 1 && apps.first?.windowCount == 2)
+        precondition(TestWindow.lists == 5 && TestWindow.titles == 0 && TestWindow.buttons == 0)
+        let rows = scan(182, .windows)!
+        TestWindow.fixtures = [second, first]
+        precondition(scan(183, .windows) == rows)
+        precondition(TestWindow.titles == 4 && TestWindow.buttons == 4)
+        let keep = rows.first { $0.windowTitle == "Keep" }!
+        precondition(keep.activity.firstSeen == start && keep.activity.lastUsed == start.addingTimeInterval(160))
+        let rule = Exclusion(entry: keep, scope: .windows)
+        inventory.setExclusions([rule])
+        scan(210) // A title exclusion still needs to find and pin its matches.
+        precondition(TestWindow.titles == 6 && TestWindow.buttons == 4)
+        first.window.title = "Changed"
+        second.window.title = "Keep"
+        scan(211, .apps)
+        precondition(TestWindow.titles == 7 && TestWindow.buttons == 4)
+        second.window.title = "Also changed"
+        precondition(scan(212, .windows)!.allSatisfy { !$0.allowsDismiss })
+        precondition(observations == 1)
+        scan(213, trusted: false)
+        precondition(scan(214, .windows)!.filter { $0.scope == .windows }.allSatisfy { $0.activity.lastUsed == nil })
+        precondition(observations == 2)
+
+        let fallback = Inventory<TestWindow>(observe: { _ in Observation(reportsCreation: false, reportsFocus: false) })
+        let before = TestWindow.lists
+        for offset in [0.0, 30.0, 60.0] {
+            _ = fallback.scan([.current], at: start.addingTimeInterval(offset), trusted: true, display: false)
+        }
+        precondition(TestWindow.lists == before + 3)
+        fallback.record(.current, event: nil, trusted: true)
+        precondition(fallback.needsFocusPolling)
+        fallback.record(nil, event: nil, trusted: true)
+        precondition(!fallback.needsFocusPolling)
+        print("PASS  Quiet apps, missed notifications, stable snapshots, Apps view, title pinning and permission changes")
     }
 
     @MainActor private static func testExclusions() {
