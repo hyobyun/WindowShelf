@@ -16,8 +16,9 @@ struct ShelfView: View {
 
     private var rows: [Entry] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = self.scope, idle = self.idle, now = monitor.now
         let filtered = monitor.entries.filter {
-            $0.visible(in: scope, query: text, idle: idle, now: monitor.now)
+            $0.visible(in: scope, query: text, idle: idle, now: now)
         }
         return Entry.ordered(filtered, oldestFirst: oldestFirst)
     }
@@ -41,7 +42,7 @@ struct ShelfView: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { item in
-                                ShelfRow(item: item, now: monitor.now,
+                                ShelfRow(item: item, age: item.activity.label(at: monitor.now),
                                          show: { monitor.perform(.show, on: item) },
                                          dismiss: { confirming = item },
                                          appRule: monitor.exclusions.first { $0.appKey == item.appKey && $0.windowTitle == nil },
@@ -49,6 +50,7 @@ struct ShelfView: View {
                                          saveApp: { monitor.exclude(item, scope: .apps) },
                                          remove: monitor.remove,
                                          manage: { managing = true })
+                                    .equatable()
                                     .disabled(monitor.acting)
                                 Divider().padding(.leading, 68)
                             }
@@ -165,7 +167,8 @@ struct ShelfView: View {
     }
 
     private func closeMenu(_ items: [Entry]) -> some View {
-        let eligible = items.filter { threshold.includes($0, at: monitor.now) }.count
+        let threshold = self.threshold, now = monitor.now
+        let eligible = items.lazy.filter { threshold.includes($0, at: now) }.count
         let label = eligible == 1 ? "Review 1 window…" : "Review \(eligible) windows…"
         return Menu {
             Button(eligible == 0 ? "No matching windows" : label) {
@@ -253,9 +256,9 @@ struct ShelfView: View {
     }
 }
 
-private struct ShelfRow: View {
+private struct ShelfRow: View, Equatable {
     let item: Entry
-    let now: Date
+    let age: String
     let show: () -> Void
     let dismiss: () -> Void
     let appRule: Exclusion?
@@ -265,7 +268,14 @@ private struct ShelfRow: View {
     let manage: () -> Void
     @State private var hovered = false
 
+    // Action targets are fixed for a given entry. A clock tick for another
+    // window shouldn't rebuild this row's buttons, menus or date formatter.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item && lhs.age == rhs.age && lhs.appRule == rhs.appRule
+    }
+
     var body: some View {
+        let detail = item.activity.detail
         HStack(spacing: 12) {
             AppIcon(url: item.appURL)
             VStack(alignment: .leading, spacing: 3) {
@@ -273,9 +283,9 @@ private struct ShelfRow: View {
                 Text(item.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading).help(item.title)
-            Text(item.activity.label(at: now))
+            Text(age)
                 .monospacedDigit().foregroundStyle(.secondary)
-                .help(item.activity.detail).accessibilityLabel(item.activity.detail)
+                .help(detail).accessibilityLabel(detail)
                 .fixedSize()
             protectionMenu
             Button("Show", action: show)
@@ -340,7 +350,7 @@ private struct AppIcon: View {
             else { Image(systemName: "app.dashed").resizable().foregroundStyle(.secondary) }
         }
         .frame(width: 36, height: 36).accessibilityHidden(true)
-        .onAppear { if let url { icon = NSWorkspace.shared.icon(forFile: url.path) } }
+        .onAppear { if icon == nil, let url { icon = NSWorkspace.shared.icon(forFile: url.path) } }
     }
 }
 
