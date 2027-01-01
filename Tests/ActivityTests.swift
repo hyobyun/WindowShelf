@@ -57,6 +57,11 @@ enum ActivityTests {
         precondition(CloseThreshold(amount: "366", unit: .days) == nil)
         precondition(!day.includes(unknown, at: start.addingTimeInterval(86400)))
         precondition(day.includes(unknown, at: start.addingTimeInterval(86401)))
+        let exactly = start.addingTimeInterval(60)
+        precondition(!unknown.activity.crossedMinute(from: start, to: start.addingTimeInterval(59)))
+        precondition(unknown.activity.crossedMinute(from: start.addingTimeInterval(59), to: exactly))
+        precondition(unknown.activity.crossedMinute(from: exactly, to: exactly.addingTimeInterval(0.1)))
+        precondition(unknown.activity.crossedMinute(from: now, to: start))
         let disabled = Entry(id: UUID(), owner: UUID(), appName: "Notes", appURL: nil,
                              windowTitle: "Sheet", minimized: false, windowCount: nil,
                              canDismiss: false, activity: unknown.activity)
@@ -82,6 +87,22 @@ enum ActivityTests {
         precondition(sample(101, .infinity) == nil)
         precondition(sample(102, .nan) == nil)
         precondition(sample(103, -1) == nil)
+        func schedule(_ idle: Double, _ elapsed: Double, displaying: Bool = true,
+                      changed: Bool = false, requested: Bool = false) -> RefreshSchedule {
+            RefreshSchedule(secondsSinceInput: idle, sinceScan: elapsed, displaying: displaying,
+                            changed: changed, requested: requested)
+        }
+        precondition(!schedule(0, 5).scan && schedule(0, 6).scan)
+        precondition(!schedule(0, 6, displaying: false).scan && schedule(0, 30, displaying: false).scan)
+        precondition(!schedule(60, 6).scan && schedule(60, 6, changed: true).scan)
+        precondition(schedule(60, 30).scan && schedule(60, 1, requested: true).scan)
+        precondition(schedule(60, 29).nextSample == 1 && schedule(60, -5).scan)
+        let quiet = schedule(120, 0).nextSample
+        precondition(quiet > schedule(1, 0).nextSample)
+        // First input just after a quiet tick must still count at maximum tolerance.
+        let wait = quiet * (1 + RefreshSchedule.tolerance)
+        precondition(sample(103 + wait, wait - 0.1) != nil)
+        print("PASS  Adaptive input timing, visible and unattended scans, explicit refresh and clock changes")
         print("PASS  Idle labels, activity clock, stale input, search, thresholds and ordering")
     }
 }

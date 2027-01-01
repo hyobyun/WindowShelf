@@ -54,8 +54,9 @@ final class WindowShelf: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Clicks that open or put away this panel are not use of the window behind it.
     func windowDidBecomeKey(_ notification: Notification) {
         monitor.ignoreInputSoFar()
-        monitor.refresh()
+        monitor.panelPresented()
     }
+    func windowDidChangeOcclusionState(_ notification: Notification) { monitor.panelPresented() }
     func windowWillClose(_ notification: Notification) { monitor.ignoreInputSoFar() }
     func windowWillMiniaturize(_ notification: Notification) { monitor.ignoreInputSoFar() }
 
