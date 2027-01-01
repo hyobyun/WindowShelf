@@ -136,7 +136,9 @@ enum ActivityTests {
         let continuous = RefreshSchedule(secondsSinceInput: 0.1, sinceScan: 1, displaying: false,
                                          changed: false, requested: false, continuous: true).nextSample
         precondition(continuous > schedule(0.1, 1).nextSample)
-        precondition((continuous + RefreshSchedule.settling) * (1 + RefreshSchedule.tolerance) < 3)
+        let settling = RefreshSchedule.settling
+        let burst = continuous + RefreshSchedule.tolerance(for: continuous) + settling + RefreshSchedule.tolerance(for: settling)
+        precondition(burst < 3)
         func quietScan(_ elapsed: TimeInterval, changed: Bool = false) -> RefreshSchedule {
             RefreshSchedule(secondsSinceInput: 200, sinceScan: elapsed, displaying: false,
                             changed: changed, requested: false, backgroundInterval: 120)
@@ -152,7 +154,8 @@ enum ActivityTests {
                                          changed: false, requested: false, sinceFullScan: 30).scan)
         }
         // First input just after a quiet tick must still count at maximum tolerance.
-        let wait = quiet * (1 + RefreshSchedule.tolerance)
+        let wait = quiet + RefreshSchedule.tolerance(for: quiet)
+        precondition(wait < 3 && abs(quiet * 11 - RefreshSchedule.background) < 0.0001)
         precondition(sample(103 + wait, wait - 0.1) != nil)
         print("PASS  Adaptive input timing, visible and unattended scans, explicit refresh and clock changes")
         print("PASS  Idle labels, activity clock, stale input, search, thresholds and ordering")

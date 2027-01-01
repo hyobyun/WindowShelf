@@ -283,6 +283,10 @@ enum WindowTests {
         precondition(fallback.needsFocusPolling)
         fallback.record(nil, event: nil, trusted: true)
         precondition(!fallback.needsFocusPolling)
+        let full = fallback.scan([.current], at: start, trusted: true, display: true)!
+        let buttons = TestWindow.buttons
+        _ = fallback.scan([.current], at: start.addingTimeInterval(6), trusted: true, display: true, reusing: full)
+        precondition(TestWindow.buttons == buttons + 2)
         print("PASS  Quiet apps, missed notifications, stable snapshots, Apps view, title pinning and permission changes")
     }
 

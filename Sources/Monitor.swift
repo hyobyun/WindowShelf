@@ -373,10 +373,44 @@ final class Monitor: NSObject, ObservableObject {
 
     private static let inputTypes: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
                                                    .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+    // Read elapsed times only. No event taps, key codes, or pointer locations.
+    private static func inputAge() -> TimeInterval {
+        inputTypes.reduce(TimeInterval.infinity) {
+            min($0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $1))
+        }
+    }
+
+    // While the panel is hidden and focus notifications are available, the
+    // worker can check for new input without waking the AppKit run loop.
+    private final class IdleTimer {
+        private let source: DispatchSourceTimer
+
+        init(queue: DispatchQueue, trusted: Bool, lastScan: Date, interval: TimeInterval,
+             wake: @escaping (IdleTimer) -> Void) {
+            let period = RefreshSchedule.quiet
+            source = DispatchSource.makeTimerSource(queue: queue)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                let elapsed = Date().timeIntervalSince(lastScan)
+                // Return to the main scheduler in time for the scan deadline.
+                guard elapsed < 0 || elapsed + period >= interval ||
+                      Monitor.inputAge() < 5 || AXIsProcessTrusted() != trusted else { return }
+                self.source.cancel()
+                DispatchQueue.main.async { wake(self) }
+            }
+            let leeway = DispatchTimeInterval.milliseconds(Int(RefreshSchedule.tolerance(for: period) * 1000))
+            source.schedule(deadline: .now() + period, repeating: period, leeway: leeway)
+            source.activate()
+        }
+
+        deinit { source.cancel() }
+    }
+
     private let queue = DispatchQueue(label: "WindowShelf.activity", qos: .utility)
     private let inventory: Inventory<LiveWindow>
     private var input = InputSample(start: Date())
     private var timer: Timer?
+    private var idleTimer: IdleTimer?
     private var busy = false
     private var pending = false
     private var focusChanged = true
@@ -423,12 +457,14 @@ final class Monitor: NSObject, ObservableObject {
         guard paused.isEmpty, let pid = note.object as? pid_t else { return }
         changedApps.insert(pid)
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { checkFocusSoon() }
+        else if idleTimer != nil { schedule(after: RefreshSchedule.settling) }
     }
 
     @objc private func workspaceChanged(_ note: Notification) {
         switch note.name {
         case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification:
             backgroundInterval = min(backgroundInterval, RefreshSchedule.background)
+            if idleTimer != nil { schedule(after: RefreshSchedule.settling) }
             return
         case NSWorkspace.didActivateApplicationNotification:
             backgroundInterval = min(backgroundInterval, RefreshSchedule.background)
@@ -445,6 +481,7 @@ final class Monitor: NSObject, ObservableObject {
         case NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
              NSWorkspace.sessionDidResignActiveNotification:
             paused.insert(note.name)
+            idleTimer = nil
             timer?.invalidate()
             timer = nil
             return
@@ -458,7 +495,7 @@ final class Monitor: NSObject, ObservableObject {
 
     private func checkFocusSoon() {
         focusChanged = true
-        if let timer, timer.fireDate.timeIntervalSinceNow > RefreshSchedule.settling {
+        if idleTimer != nil || (timer?.fireDate.timeIntervalSinceNow ?? 0) > RefreshSchedule.settling {
             schedule(after: RefreshSchedule.settling)
         }
     }
@@ -473,13 +510,25 @@ final class Monitor: NSObject, ObservableObject {
     // earlier deadline replaces it, so there is only ever one timer.
     private func schedule(after delay: TimeInterval, settled: Bool = false) {
         guard !busy, paused.isEmpty else { return }
+        idleTimer = nil
         let repeatable = delay == RefreshSchedule.quiet
+        if repeatable, !pollFocus, !focusChanged, !pending, changedApps.isEmpty, !spaceChanged, !displaying {
+            timer?.invalidate()
+            timer = nil
+            idleTimer = IdleTimer(queue: queue, trusted: trusted, lastScan: lastScan,
+                                  interval: backgroundInterval) { [weak self] fired in
+                // A manual refresh, focus change or sleep may have superseded it.
+                guard let self, self.idleTimer === fired else { return }
+                self.tick()
+            }
+            return
+        }
         if repeatable, let timer, timer.isValid, timer.timeInterval == delay { return }
         timer?.invalidate()
         let timer = Timer(fire: Date().addingTimeInterval(delay), interval: delay, repeats: repeatable) { [weak self] _ in
             self?.tick(settled: settled)
         }
-        timer.tolerance = delay * RefreshSchedule.tolerance
+        timer.tolerance = RefreshSchedule.tolerance(for: delay)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -558,11 +607,9 @@ final class Monitor: NSObject, ObservableObject {
 
     private func tick(settled: Bool = false) {
         guard !busy, paused.isEmpty else { return }
+        idleTimer = nil
         let date = Date()
-        // Read elapsed times only. No event taps, key codes, or pointer locations.
-        let since = Self.inputTypes.reduce(TimeInterval.infinity) {
-            min($0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $1))
-        }
+        let since = Self.inputAge()
         // A click or key press takes a moment to bring something else forward.
         // Look after that, so it isn't credited to the window it leaves behind.
         if since < RefreshSchedule.settling, !settled, !pending {

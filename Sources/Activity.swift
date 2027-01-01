@@ -182,10 +182,12 @@ struct Entry: Identifiable, Equatable {
 // panel can advance its clock without re-reading every window's controls.
 struct RefreshSchedule {
     static let settling: TimeInterval = 0.3
-    static let quiet: TimeInterval = 2.5
-    static let tolerance = 0.1
     static let background: TimeInterval = 30
     static let reconciliation: TimeInterval = 120
+    // Fit eleven checks into a background scan period. Ten would leave
+    // no room for scheduling delays before an input sample becomes stale.
+    static let quiet = background / 11
+    static func tolerance(for delay: TimeInterval) -> TimeInterval { min(0.125, delay * 0.1) }
     let scan: Bool
     let nextSample: TimeInterval
 
