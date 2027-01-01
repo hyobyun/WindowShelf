@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 // Use AppKit directly against two windows we own. No Accessibility grant,
 // interaction with other processes or inspection of other windows is needed.
@@ -103,6 +104,8 @@ enum WindowTests {
                 second.window.close()
                 print("PASS  AppKit windows, duplicate titles, focus, stable identity, changed titles, stale targets and exact close")
                 testScanCosts()
+                testPassivePanel()
+                testDisplayClock()
                 testExclusions()
                 testUnlisted()
                 testHandover()
@@ -111,6 +114,97 @@ enum WindowTests {
             }
         }
         application.run()
+    }
+
+    @MainActor private static func testDisplayClock() {
+        let monitor = Monitor(exclusions: [])
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        func row(_ title: String) -> Entry {
+            Entry(id: UUID(), owner: UUID(), appName: "Fixture", appURL: nil, windowTitle: title,
+                  minimized: false, windowCount: nil, canDismiss: true, activity: Activity(firstSeen: start))
+        }
+        var active = row("Active")
+        active.activity.record(start.addingTimeInterval(1))
+        let other = row("Other")
+        monitor.clock.threshold = CloseThreshold(minutes: 1)
+        monitor.applySnapshot([active, other], at: start.addingTimeInterval(2))
+        var lists = 0, labels = 0
+        let list = monitor.objectWillChange.sink { lists += 1 }
+        let clock = monitor.clock.objectWillChange.sink { labels += 1 }
+        defer { list.cancel(); clock.cancel() }
+        active.activity.record(start.addingTimeInterval(10))
+        let entries = [active, other]
+        monitor.applySnapshot(entries, at: start.addingTimeInterval(11))
+        precondition(lists == 0 && labels == 1 && monitor.clock.latest == active)
+        precondition(monitor.entries == entries)
+        monitor.applySnapshot(entries, at: start.addingTimeInterval(60))
+        precondition(lists == 0 && labels == 2 && other.activity.label(at: monitor.now) == "≥ 1m")
+        monitor.applySnapshot(entries, at: start.addingTimeInterval(66))
+        precondition(lists == 1 && labels == 2)
+        let review = CloseReview(visible: monitor.entries, threshold: monitor.clock.threshold, date: monitor.now)
+        precondition(review.candidates == [other])
+        monitor.clock.idle = .quarter
+        monitor.applySnapshot(entries, at: start.addingTimeInterval(900))
+        precondition(lists == 2 && labels == 3 && review.candidates == [other])
+        monitor.applySnapshot([other], at: start.addingTimeInterval(905))
+        precondition(lists == 3 && monitor.clock.latest == nil)
+        print("PASS  Clock-only updates, exact review timestamps and full updates at filter and close boundaries")
+    }
+
+    @MainActor private static func testPassivePanel() {
+        struct Observation: WindowObservation {
+            let reportsCreation = true, reportsFocus = true
+        }
+        let active = makeWindow(), other = makeWindow(), added = makeWindow()
+        defer {
+            TestWindow.focused = nil
+            active.window.close()
+            other.window.close()
+            added.window.close()
+        }
+        active.window.title = "Active"
+        other.window.title = "Quiet"
+        added.window.title = "New"
+        TestWindow.fixtures = [active, other]
+        TestWindow.focused = active
+        let inventory = Inventory<TestWindow>(observe: { _ in Observation() })
+        inventory.record(.current, event: nil, trusted: true)
+        func scan(_ previous: [Entry] = [], changed: Set<pid_t> = []) -> [Entry] {
+            TestWindow.titles = 0
+            TestWindow.buttons = 0
+            return inventory.scan([.current], at: Date(), trusted: true, display: true,
+                                  changed: changed, reusing: previous)!
+        }
+        let first = scan()
+        precondition(TestWindow.titles == 2 && TestWindow.buttons == 2)
+        active.window.title = "Typing"
+        other.window.title = "Renamed"
+        TestWindow.fixtures?.append(added)
+        let next = scan(first)
+        precondition(TestWindow.titles == 2 && TestWindow.buttons == 2)
+        precondition(Set(next.compactMap(\.windowTitle)) == ["Typing", "Quiet", "New"])
+        let notified = scan(next, changed: [getpid()])
+        precondition(TestWindow.titles == 3 && notified.contains { $0.title == "Renamed" })
+        TestWindow.focused = other
+        inventory.record(.current, event: Date(), trusted: true)
+        TestWindow.focused = active
+        inventory.record(.current, event: nil, trusted: true)
+        let used = scan(notified)
+        precondition(TestWindow.titles == 2 && used.first { $0.title == "Renamed" }?.activity.lastUsed != nil)
+        TestWindow.focused = nil
+        inventory.record(.current, event: nil, trusted: true)
+        _ = scan(used)
+        precondition(TestWindow.titles == 3)
+        TestWindow.focused = active
+        inventory.record(.current, event: nil, trusted: true)
+        let rule = Exclusion(entry: first.first { $0.title == "Quiet" }!, scope: .windows)
+        inventory.setExclusions([rule])
+        other.window.title = "Quiet"
+        let protected = scan(used)
+        precondition(TestWindow.titles == 3 && protected.first { $0.title == "Quiet" }?.exclusion == rule)
+        TestWindow.fixtures = [active, other]
+        precondition(!scan(protected).contains { $0.title == "New" })
+        print("PASS  Passive panel checks membership, focus, new windows, recent use, notifications and title rules")
     }
 
     @MainActor private static func testScanCosts() {
@@ -140,9 +234,12 @@ enum WindowTests {
             inventory.scan([.current], at: start.addingTimeInterval(seconds), trusted: trusted,
                            display: scope != nil, scope: scope ?? .windows, changed: changed)
         }
-        precondition(scan(0) == nil && scan(30) == nil && scan(60) == nil && scan(90) == nil)
+        precondition(scan(0) == nil && inventory.backgroundInterval == 120)
+        precondition(scan(30) == nil && inventory.backgroundInterval == 90)
+        precondition(scan(60) == nil && scan(90) == nil && inventory.backgroundInterval == 30)
         precondition(TestWindow.lists == 1 && observations == 1)
         scan(120) // Periodic recovery even if no notification arrived.
+        precondition(inventory.backgroundInterval == 120)
         scan(150, changed: [getpid()])
         TestWindow.focused = first
         inventory.record(.current, event: start.addingTimeInterval(160), trusted: true)
@@ -161,6 +258,7 @@ enum WindowTests {
         let rule = Exclusion(entry: keep, scope: .windows)
         inventory.setExclusions([rule])
         scan(210) // A title exclusion still needs to find and pin its matches.
+        precondition(inventory.backgroundInterval == 30)
         precondition(TestWindow.titles == 6 && TestWindow.buttons == 4)
         first.window.title = "Changed"
         second.window.title = "Keep"
@@ -170,6 +268,7 @@ enum WindowTests {
         precondition(scan(212, .windows)!.allSatisfy { !$0.allowsDismiss })
         precondition(observations == 1)
         scan(213, trusted: false)
+        precondition(inventory.backgroundInterval == 120)
         precondition(scan(214, .windows)!.filter { $0.scope == .windows }.allSatisfy { $0.activity.lastUsed == nil })
         precondition(observations == 2)
 
@@ -179,10 +278,15 @@ enum WindowTests {
             _ = fallback.scan([.current], at: start.addingTimeInterval(offset), trusted: true, display: false)
         }
         precondition(TestWindow.lists == before + 3)
+        precondition(fallback.backgroundInterval == 30)
         fallback.record(.current, event: nil, trusted: true)
         precondition(fallback.needsFocusPolling)
         fallback.record(nil, event: nil, trusted: true)
         precondition(!fallback.needsFocusPolling)
+        let full = fallback.scan([.current], at: start, trusted: true, display: true)!
+        let buttons = TestWindow.buttons
+        _ = fallback.scan([.current], at: start.addingTimeInterval(6), trusted: true, display: true, reusing: full)
+        precondition(TestWindow.buttons == buttons + 2)
         print("PASS  Quiet apps, missed notifications, stable snapshots, Apps view, title pinning and permission changes")
     }
 
@@ -379,6 +483,13 @@ enum WindowTests {
         let tabs = makeTabs(), front = rows(tabs)
         precondition(front.map(\.title) == ["Row 0"] && close(front[0]))
         precondition(!tabs.contains(where: \.exists) && other.window.isVisible)
+
+        // Minimized after the last refresh. Never expand a single-tab close.
+        let minimized = makeTabs(), previous = rows(minimized)[0]
+        TestWindow.minimized = true
+        precondition(close(previous) && minimized.map(\.exists) == [false, true, true])
+        TestWindow.minimized = false
+        for tab in minimized.dropFirst() { tab.window.close() }
 
         // A tab that stays open keeps those behind it.
         let unsaved = Unsaved(), mixed = makeTabs()

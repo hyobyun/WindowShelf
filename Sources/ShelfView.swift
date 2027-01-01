@@ -42,7 +42,7 @@ struct ShelfView: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { item in
-                                ShelfRow(item: item, age: item.activity.label(at: monitor.now),
+                                ShelfRow(item: item, clock: monitor.clock,
                                          show: { monitor.perform(.show, on: item) },
                                          dismiss: { confirming = item },
                                          appRule: monitor.exclusions.first { $0.appKey == item.appKey && $0.windowTitle == nil },
@@ -85,6 +85,8 @@ struct ShelfView: View {
         .onChange(of: monitor.trusted) {
             if !monitor.trusted { review = nil }
         }
+        .onChange(of: idle, initial: true) { monitor.clock.idle = idle }
+        .onChange(of: threshold, initial: true) { monitor.clock.threshold = threshold }
         .alert(confirming?.scope == .apps ? "Quit \(confirming?.appName ?? "app")?" : "Close this window?",
                isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                presenting: confirming) { item in
@@ -172,7 +174,7 @@ struct ShelfView: View {
         let label = eligible == 1 ? "Review 1 window…" : "Review \(eligible) windows…"
         return Menu {
             Button(eligible == 0 ? "No matching windows" : label) {
-                review = CloseReview(visible: items, threshold: threshold, date: monitor.now)
+                review = CloseReview(visible: rows, threshold: threshold, date: monitor.now)
             }
             .disabled(eligible == 0)
             Divider()
@@ -256,9 +258,24 @@ struct ShelfView: View {
     }
 }
 
+private struct AgeLabel: View {
+    let item: Entry
+    let detail: String
+    @ObservedObject var clock: ShelfClock
+
+    var body: some View {
+        let latest = clock.latest.flatMap { $0.id == item.id ? $0.activity : nil }
+        let description = latest?.detail ?? detail
+        Text((latest ?? item.activity).label(at: clock.now))
+            .monospacedDigit().foregroundStyle(.secondary)
+            .help(description).accessibilityLabel(description)
+            .fixedSize()
+    }
+}
+
 private struct ShelfRow: View, Equatable {
     let item: Entry
-    let age: String
+    let clock: ShelfClock
     let show: () -> Void
     let dismiss: () -> Void
     let appRule: Exclusion?
@@ -271,11 +288,10 @@ private struct ShelfRow: View, Equatable {
     // Action targets are fixed for a given entry. A clock tick for another
     // window shouldn't rebuild this row's buttons, menus or date formatter.
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item && lhs.age == rhs.age && lhs.appRule == rhs.appRule
+        lhs.item == rhs.item && lhs.clock === rhs.clock && lhs.appRule == rhs.appRule
     }
 
     var body: some View {
-        let detail = item.activity.detail
         HStack(spacing: 12) {
             AppIcon(url: item.appURL)
             VStack(alignment: .leading, spacing: 3) {
@@ -283,10 +299,7 @@ private struct ShelfRow: View, Equatable {
                 Text(item.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading).help(item.title)
-            Text(age)
-                .monospacedDigit().foregroundStyle(.secondary)
-                .help(detail).accessibilityLabel(detail)
-                .fixedSize()
+            AgeLabel(item: item, detail: item.activity.detail, clock: clock)
             protectionMenu
             Button("Show", action: show)
                 .accessibilityLabel("Show \(item.title)")

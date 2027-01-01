@@ -58,14 +58,26 @@ enum ActivityTests {
         precondition(!day.includes(unknown, at: start.addingTimeInterval(86400)))
         precondition(day.includes(unknown, at: start.addingTimeInterval(86401)))
         let exactly = start.addingTimeInterval(60)
-        precondition(!unknown.activity.crossedMinute(from: start, to: start.addingTimeInterval(59)))
-        precondition(unknown.activity.crossedMinute(from: start.addingTimeInterval(59), to: exactly))
-        precondition(unknown.activity.crossedMinute(from: exactly, to: exactly.addingTimeInterval(0.1)))
-        precondition(unknown.activity.crossedMinute(from: now, to: start))
+        let minute = CloseThreshold(minutes: 1)
+        let quarter = start.addingTimeInterval(900)
+        precondition(!unknown.activity.labelChanged(from: start, to: start.addingTimeInterval(59)))
+        precondition(unknown.activity.labelChanged(from: start.addingTimeInterval(59), to: exactly))
+        precondition(!unknown.activity.labelChanged(from: exactly, to: exactly.addingTimeInterval(0.1)))
+        precondition(unknown.activity.labelChanged(from: now, to: start))
+        precondition(!unknown.activity.labelChanged(from: now, to: now.addingTimeInterval(3599)))
+        precondition(unknown.activity.labelChanged(from: now, to: now.addingTimeInterval(3600)))
+        precondition(!unknown.crossesCutoff(from: start, to: exactly, idle: .all, close: minute))
+        precondition(unknown.crossesCutoff(from: exactly, to: exactly.addingTimeInterval(0.1), idle: .all, close: minute))
+        precondition(!unknown.crossesCutoff(from: exactly, to: exactly.addingTimeInterval(1), idle: .quarter, close: minute))
+        precondition(unknown.crossesCutoff(from: start, to: quarter, idle: .quarter, close: day))
+        precondition(unknown.crossesCutoff(from: quarter, to: start, idle: .quarter, close: day))
+        precondition(app.crossesCutoff(from: start, to: quarter, idle: .quarter, close: day))
+        precondition(!app.crossesCutoff(from: start, to: now, idle: .all, close: day))
         let disabled = Entry(id: UUID(), owner: UUID(), appName: "Notes", appURL: nil,
                              windowTitle: "Sheet", minimized: false, windowCount: nil,
                              canDismiss: false, activity: unknown.activity)
         let old = item("Also old", unknown.activity)
+        precondition(!disabled.crossesCutoff(from: start, to: now, idle: .all, close: day))
         let visible = [app, unknown, recent, disabled, old]
         let review = CloseReview(visible: visible, threshold: day, date: now)
         precondition(review.candidates == [unknown, old])
@@ -74,6 +86,28 @@ enum ActivityTests {
         let search = visible.filter { $0.matches("untitled") }
         precondition(CloseReview(visible: search, threshold: day, date: now).candidates == [unknown])
         print("PASS  Close cutoff, custom units, selection, filtered scope, eligibility and strict boundary")
+
+        var active = recent
+        active.activity.record(now.addingTimeInterval(-10))
+        var typed = active
+        typed.activity.record(now.addingTimeInterval(-1))
+        func continued(_ before: [Entry], _ after: [Entry]) -> Entry? {
+            Entry.continuingUse(from: before, to: after, in: .windows, at: now)
+        }
+        precondition(continued([unknown, active], [unknown, typed]) == typed)
+        precondition(continued([recent], [typed]) == nil) // An idle row became active.
+        precondition(continued([typed], [active]) == nil)
+        precondition(continued([active], [typed, unknown]) == nil)
+        precondition(continued([active], [item("Renamed", typed.activity)]) == nil)
+        var protected = typed
+        protected.exclusion = Exclusion(entry: protected, scope: .windows)
+        precondition(continued([active], [protected]) == nil)
+        for seconds in [-10.0, -5] {
+            var other = old
+            other.activity.record(now.addingTimeInterval(seconds))
+            precondition(continued([active, other], [typed, other]) == nil)
+        }
+        print("PASS  Continuing input updates the newest timestamp, ties and list changes require a refresh")
 
         var input = InputSample(start: start)
         func sample(_ interval: Double, _ seconds: Double) -> Date? {
@@ -99,8 +133,29 @@ enum ActivityTests {
         precondition(schedule(60, 29).nextSample == 1 && schedule(60, -5).scan)
         let quiet = schedule(120, 0).nextSample
         precondition(quiet > schedule(1, 0).nextSample)
+        let continuous = RefreshSchedule(secondsSinceInput: 0.1, sinceScan: 1, displaying: false,
+                                         changed: false, requested: false, continuous: true).nextSample
+        precondition(continuous > schedule(0.1, 1).nextSample)
+        let settling = RefreshSchedule.settling
+        let burst = continuous + RefreshSchedule.tolerance(for: continuous) + settling + RefreshSchedule.tolerance(for: settling)
+        precondition(burst < 3)
+        func quietScan(_ elapsed: TimeInterval, changed: Bool = false) -> RefreshSchedule {
+            RefreshSchedule(secondsSinceInput: 200, sinceScan: elapsed, displaying: false,
+                            changed: changed, requested: false, backgroundInterval: 120)
+        }
+        precondition(!quietScan(30).scan && quietScan(30, changed: true).scan)
+        precondition(quietScan(119).nextSample == 1 && quietScan(120).scan)
+        // An intermediate check while typing must not delay the next full scan.
+        for age in [0.0, 600.0] {
+            let partial = RefreshSchedule(secondsSinceInput: age, sinceScan: 1, displaying: true,
+                                          changed: false, requested: false, sinceFullScan: 29.5)
+            precondition(!partial.scan && partial.nextSample == 0.5)
+            precondition(RefreshSchedule(secondsSinceInput: age, sinceScan: 2, displaying: true,
+                                         changed: false, requested: false, sinceFullScan: 30).scan)
+        }
         // First input just after a quiet tick must still count at maximum tolerance.
-        let wait = quiet * (1 + RefreshSchedule.tolerance)
+        let wait = quiet + RefreshSchedule.tolerance(for: quiet)
+        precondition(wait < 3 && abs(quiet * 11 - RefreshSchedule.background) < 0.0001)
         precondition(sample(103 + wait, wait - 0.1) != nil)
         print("PASS  Adaptive input timing, visible and unattended scans, explicit refresh and clock changes")
         print("PASS  Idle labels, activity clock, stale input, search, thresholds and ordering")
