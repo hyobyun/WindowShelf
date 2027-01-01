@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import CoreGraphics
 
 private struct WindowRecord {
@@ -16,20 +17,25 @@ private final class AppRecord<Window: WindowHandle> {
     var windows: [Window: WindowRecord] = [:]
     private(set) var windowCount: Int?
     private var observation: WindowObservation?
-    private var lastScan = Date.distantPast
+    private(set) var lastScan = Date.distantPast
     private var usedSinceScan = false
     let appKey: String
     let name: String
+    let bundleID: String?
+    let appURL: URL?
 
     init(_ app: NSRunningApplication, firstSeen: Date) {
         self.app = app
-        name = app.localizedName ?? app.bundleIdentifier ?? "Application"
-        appKey = Exclusion.key(bundleID: app.bundleIdentifier, url: app.bundleURL, name: name)
+        bundleID = app.bundleIdentifier
+        appURL = app.bundleURL
+        name = app.localizedName ?? bundleID ?? "Application"
+        appKey = Exclusion.key(bundleID: bundleID, url: appURL, name: name)
         activity = Activity(firstSeen: firstSeen)
     }
 
-    var canQuit: Bool { app.bundleIdentifier != "com.apple.finder" }
+    var canQuit: Bool { bundleID != "com.apple.finder" }
     var reportsFocus: Bool { observation?.reportsFocus == true }
+    var reportsCreation: Bool { windowCount != nil && observation?.reportsCreation == true }
 
     func record(_ date: Date, in window: Window) {
         usedSinceScan = true
@@ -63,8 +69,8 @@ private final class AppRecord<Window: WindowHandle> {
         // Quiet apps with creation notifications can wait between background
         // checks. Reconcile periodically even if the app misses a notification.
         let trackTitles = backgroundRules.contains { $0.windowTitle != nil }
-        if !refresh, !usedSinceScan, !trackTitles, windowCount != nil,
-           observation?.reportsCreation == true, (0..<120).contains(now.timeIntervalSince(lastScan)) { return }
+        if !refresh, !usedSinceScan, !trackTitles, reportsCreation,
+           (0..<RefreshSchedule.reconciliation).contains(now.timeIntervalSince(lastScan)) { return }
 
         // A timeout should neither erase the history nor offer stale actions.
         windowCount = nil
@@ -91,19 +97,22 @@ private final class AppRecord<Window: WindowHandle> {
         }
     }
 
-    func entries(scope: Scope, rules: [Exclusion]) -> [Entry] {
+    func entries(scope: Scope, rules: [Exclusion], reusing previous: [UUID: Entry], focused: Window?) -> [Entry] {
         // A hidden tab or another Space may contain a protected window.
         // A saved window rule therefore also prevents quitting the whole app.
         let summary = Entry(
-            id: id, owner: id, appName: name, appURL: app.bundleURL,
+            id: id, owner: id, appName: name, appURL: appURL,
             windowTitle: nil, minimized: false,
             windowCount: windowCount,
-            canDismiss: canQuit, activity: activity, bundleID: app.bundleIdentifier,
+            canDismiss: canQuit, activity: activity, bundleID: bundleID,
             exclusion: rules.first { $0.windowTitle == nil } ?? rules.first
         )
         guard scope == .windows, windowCount != nil else { return [summary] }
         return [summary] + windows.compactMap { window, info in
-            guard info.listed, let details = window.details else { return nil }
+            guard info.listed else { return nil }
+            if let row = previous[info.id], window != focused, row.activity == info.activity,
+               row.exclusion == summary.exclusion { return row }
+            guard let details = window.details else { return nil }
             return Entry(
                 id: info.id, owner: id, appName: name, appURL: summary.appURL,
                 windowTitle: details.title, minimized: details.isMinimized,
@@ -143,6 +152,7 @@ final class Inventory<Window: WindowHandle> {
     private let observe: ((pid_t) -> WindowObservation)?
 
     var needsFocusPolling: Bool { focus?.owner.reportsFocus == false }
+    private(set) var backgroundInterval = RefreshSchedule.background
 
     init(exclusions: [Exclusion] = [], observe: ((pid_t) -> WindowObservation)? = nil) {
         self.exclusions = Dictionary(grouping: exclusions, by: \.appKey)
@@ -165,7 +175,9 @@ final class Inventory<Window: WindowHandle> {
 
     private func item(_ app: NSRunningApplication, at date: Date) -> AppRecord<Window> {
         let pid = app.processIdentifier
-        if let existing = apps[pid], existing.app.isEqual(app), !existing.app.isTerminated {
+        // Callers already checked that the incoming application is alive.
+        // Compare the process identities too, since macOS can reuse a PID.
+        if let existing = apps[pid], existing.app.isEqual(app) {
             return existing
         }
         let created = AppRecord<Window>(app, firstSeen: date)
@@ -196,15 +208,39 @@ final class Inventory<Window: WindowHandle> {
     }
 
     func scan(_ running: [NSRunningApplication], at date: Date, trusted: Bool, display: Bool,
-              scope: Scope = .windows, changed: Set<pid_t> = []) -> [Entry]? {
-        let live = Set(running.map(\.processIdentifier))
-        for (pid, owner) in apps where !live.contains(pid) || owner.app.isTerminated { apps[pid] = nil }
+              scope: Scope = .windows, changed: Set<pid_t> = [], reusing previous: [Entry] = []) -> [Entry]? {
+        var live = Set<pid_t>()
+        backgroundInterval = RefreshSchedule.reconciliation
         for app in running where !app.isTerminated {
+            live.insert(app.processIdentifier)
             let owner = item(app, at: date)
+            let rules = rules(for: owner)
             owner.scan(at: date, trusted: trusted, refresh: display || changed.contains(app.processIdentifier),
-                       backgroundRules: display && scope == .windows ? [] : rules(for: owner), observe: observe)
+                       backgroundRules: display && scope == .windows ? [] : rules, observe: observe)
+            // Without Accessibility, workspace notifications still cover
+            // app launches and exits. A permission change forces a fresh scan.
+            guard trusted else { continue }
+            // Even a skipped app has a deadline. Other apps' notifications
+            // must not keep pushing its recovery scan into the future.
+            let next = owner.reportsCreation && !rules.contains(where: { $0.windowTitle != nil })
+                ? RefreshSchedule.reconciliation - date.timeIntervalSince(owner.lastScan)
+                : RefreshSchedule.background
+            backgroundInterval = min(backgroundInterval, next)
         }
-        return display ? apps.values.flatMap { $0.entries(scope: scope, rules: rules(for: $0)) } : nil
+        for pid in apps.keys where !live.contains(pid) { apps[pid] = nil }
+        guard display else { return nil }
+        let rows = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+        return apps.values.flatMap { owner in
+            let rules = rules(for: owner)
+            // Between full passes, still read membership and the active window.
+            // A missing notification or focus, or a title rule, needs fresh details.
+            let active = focus?.owner === owner
+            let reuse = !rows.isEmpty && owner.reportsCreation && owner.reportsFocus &&
+                !changed.contains(owner.app.processIdentifier) && (!active || focus?.window != nil) &&
+                !rules.contains(where: { $0.windowTitle != nil })
+            return owner.entries(scope: scope, rules: rules, reusing: reuse ? rows : [:],
+                                 focused: active ? focus?.window : nil)
+        }
     }
 
     func closeReviewed(_ entry: Entry, threshold: CloseThreshold, at date: Date, trusted: Bool) -> Bool {
@@ -250,8 +286,11 @@ final class Inventory<Window: WindowHandle> {
             guard owner.exclusion(for: window, rules: applicable) == nil else { return protected }
             // The handle identifies the window. Terminals, players and web pages
             // change their titles all the time without being used.
+            // A minimized row represents just one tab. A later restore must
+            // never expand that selection to include its siblings.
             guard window.canClose,
-                  close(window, tabs: entry.minimized ? 1 : window.tabCount, of: owner, listed: listed, include: include) else {
+                  close(window, tabs: entry.minimized || window.isMinimized ? 1 : window.tabCount,
+                        of: owner, listed: listed, include: include) else {
                 return ActionResult(error: "The app didn’t close this window or some of its tabs. Check for an open dialog or use Show.")
             }
             return ActionResult()
@@ -295,13 +334,30 @@ final class Inventory<Window: WindowHandle> {
     }
 }
 
+// Only the elapsed-time labels observe this clock. Notify the whole panel
+// when elapsed time changes which rows or close candidates it should offer.
+final class ShelfClock: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var now = Date()
+    private(set) var latest: Entry?
+    var idle = IdleFilter.all
+    var threshold = CloseThreshold(minutes: CloseThreshold.defaultMinutes)
+
+    func advance(to date: Date, latest: Entry?, labelsChanged: Bool) {
+        if labelsChanged { objectWillChange.send() }
+        now = date
+        self.latest = latest
+    }
+}
+
 final class Monitor: NSObject, ObservableObject {
-    @Published private(set) var entries: [Entry] = []
+    private(set) var entries: [Entry] = []
     @Published private(set) var exclusions: [Exclusion]
     @Published private(set) var trusted = AXIsProcessTrusted()
     @Published private(set) var refreshing = false
     @Published private(set) var acting = false
-    @Published private(set) var now = Date()
+    let clock = ShelfClock()
+    var now: Date { clock.now }
     @Published var error: String?
     @Published var scope = Scope.windows {
         didSet { if oldValue != scope { refresh() } }
@@ -329,6 +385,8 @@ final class Monitor: NSObject, ObservableObject {
     private var changedApps = Set<pid_t>()
     private var paused = Set<Notification.Name>()
     private var lastScan = Date.distantPast
+    private var lastFullScan = Date.distantPast
+    private var backgroundInterval = RefreshSchedule.background
     weak var window: NSWindow?
 
     private var displaying: Bool {
@@ -339,7 +397,7 @@ final class Monitor: NSObject, ObservableObject {
     #if PREVIEW
     func preview(_ sample: [Entry], trusted: Bool) {
         self.trusted = trusted
-        entries = sample
+        applySnapshot(sample, at: Date())
     }
     #endif
 
@@ -348,7 +406,8 @@ final class Monitor: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(windowChanged),
                                                name: AXWindowObservation.changed, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
                      NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
                      NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
@@ -368,7 +427,11 @@ final class Monitor: NSObject, ObservableObject {
 
     @objc private func workspaceChanged(_ note: Notification) {
         switch note.name {
+        case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification:
+            backgroundInterval = min(backgroundInterval, RefreshSchedule.background)
+            return
         case NSWorkspace.didActivateApplicationNotification:
+            backgroundInterval = min(backgroundInterval, RefreshSchedule.background)
             checkFocusSoon()
             return
         case NSWorkspace.activeSpaceDidChangeNotification:
@@ -406,11 +469,14 @@ final class Monitor: NSObject, ObservableObject {
         schedule(after: 0.05)
     }
 
-    // Only one wakeup is outstanding, including the delay for a fresh click.
+    // Keep the quiet timer installed across idle ticks. A scan, input or
+    // earlier deadline replaces it, so there is only ever one timer.
     private func schedule(after delay: TimeInterval, settled: Bool = false) {
         guard !busy, paused.isEmpty else { return }
+        let repeatable = delay == RefreshSchedule.quiet
+        if repeatable, let timer, timer.isValid, timer.timeInterval == delay { return }
         timer?.invalidate()
-        let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 0, repeats: false) { [weak self] _ in
+        let timer = Timer(fire: Date().addingTimeInterval(delay), interval: delay, repeats: repeatable) { [weak self] _ in
             self?.tick(settled: settled)
         }
         timer.tolerance = delay * RefreshSchedule.tolerance
@@ -459,21 +525,39 @@ final class Monitor: NSObject, ObservableObject {
     }
 
     private static func include(_ app: NSRunningApplication) -> Bool {
-        app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier != getpid()
+        app.activationPolicy == .regular && app.processIdentifier != getpid()
     }
 
-    private func advanceClock(to date: Date) {
-        // Coalesce crossings when many windows have slightly different ages.
-        guard !(0..<5).contains(date.timeIntervalSince(now)) else { return }
-        if entries.contains(where: { $0.scope == scope && $0.activity.crossedMinute(from: now, to: date) }) {
-            now = date
+    func applySnapshot(_ result: [Entry], at date: Date) {
+        guard entries != result else { return advanceClock(to: date) }
+        let latest = Entry.continuingUse(from: entries, to: result, in: scope, at: date)
+        if latest == nil { objectWillChange.send() }
+        // Always retain exact timestamps for sorting, filters and reviews.
+        entries = result
+        if let latest {
+            advanceClock(to: date, latest: latest)
+        } else {
+            clock.advance(to: date, latest: nil, labelsChanged: true)
         }
+    }
+
+    private func advanceClock(to date: Date, latest: Entry? = nil) {
+        // Coalesce crossings when many windows have slightly different ages.
+        let before = now
+        guard latest != nil || !(0..<5).contains(date.timeIntervalSince(before)) else { return }
+        let scope = self.scope
+        let cutoff = entries.contains { entry in
+            entry.scope == scope && entry.crossesCutoff(from: before, to: date, idle: clock.idle, close: clock.threshold)
+        }
+        if cutoff { objectWillChange.send() }
+        let labelsChanged = latest != nil || entries.contains {
+            $0.scope == scope && $0.activity.labelChanged(from: before, to: date)
+        }
+        clock.advance(to: date, latest: latest ?? clock.latest, labelsChanged: labelsChanged)
     }
 
     private func tick(settled: Bool = false) {
         guard !busy, paused.isEmpty else { return }
-        timer?.invalidate()
-        timer = nil
         let date = Date()
         // Read elapsed times only. No event taps, key codes, or pointer locations.
         let since = Self.inputTypes.reduce(TimeInterval.infinity) {
@@ -489,26 +573,39 @@ final class Monitor: NSObject, ObservableObject {
         let allowed = AXIsProcessTrusted()
         if allowed != trusted {
             trusted = allowed
-            if !allowed { entries.removeAll() }
+            if !allowed { applySnapshot([], at: date) }
             pending = true
         }
-        let timing = RefreshSchedule(secondsSinceInput: since, sinceScan: date.timeIntervalSince(lastScan),
-                                     displaying: display, changed: spaceChanged || !changedApps.isEmpty, requested: pending)
-        if display && !timing.scan { advanceClock(to: date) }
         let event = input.consume(at: date, secondsSinceInput: since)
+        if event != nil && allowed { backgroundInterval = min(backgroundInterval, RefreshSchedule.background) }
+        let continuous = settled && since < RefreshSchedule.settling && !pollFocus && !focusChanged
+        let sinceFullScan = date.timeIntervalSince(lastFullScan)
+        let timing = RefreshSchedule(secondsSinceInput: since, sinceScan: date.timeIntervalSince(lastScan),
+                                     displaying: display, changed: spaceChanged || !changedApps.isEmpty,
+                                     requested: pending, continuous: continuous, backgroundInterval: backgroundInterval,
+                                     sinceFullScan: sinceFullScan)
+        if display && !timing.scan { advanceClock(to: date) }
         // Idle ticks don't need a worker dispatch or a focused-window AX call.
         guard timing.scan || focusChanged || pollFocus || event != nil else {
             schedule(after: timing.nextSample)
             return
         }
-        focusChanged = false
+        timer?.invalidate()
+        timer = nil
         let workspace = NSWorkspace.shared
-        let app = workspace.frontmostApplication.flatMap { Self.include($0) ? $0 : nil }
-        let running = timing.scan ? workspace.runningApplications.filter(Self.include) : []
-        let changed = !display && (pending || spaceChanged) ? Set(running.map(\.processIdentifier)) : changedApps
+        let app = workspace.frontmostApplication
+        focusChanged = false
+        let running = timing.scan ? workspace.runningApplications : []
+        let refreshAll = !display && (pending || spaceChanged)
+        let changed = changedApps
         let scope = self.scope
+        let reuse = timing.scan && display && scope == .windows && !pending && !spaceChanged &&
+            window?.isKeyWindow == false && (0..<RefreshSchedule.background).contains(sinceFullScan)
+        let previous = reuse ? entries : []
         if timing.scan {
             lastScan = date
+            if !reuse { lastFullScan = display ? date : .distantPast }
+            backgroundInterval = RefreshSchedule.reconciliation
             changedApps.removeAll()
             spaceChanged = false
             if pending && display && !refreshing { refreshing = true }
@@ -516,19 +613,26 @@ final class Monitor: NSObject, ObservableObject {
         }
         busy = true
         queue.async { [inventory] in
-            inventory.record(app?.isActive == true ? app : nil, event: event, trusted: allowed)
-            let result = timing.scan ? inventory.scan(running, at: date, trusted: allowed, display: display,
-                                                      scope: scope, changed: changed) : nil
+            // Inspect the running applications once on the worker. Recheck
+            // activation here in case focus changed while this was queued.
+            let active = app?.isActive == true ? app : nil
+            inventory.record(active.flatMap { Self.include($0) ? $0 : nil }, event: event, trusted: allowed)
+            let result: [Entry]?
+            if timing.scan {
+                let apps = running.filter(Self.include)
+                let dirty = refreshAll ? Set(apps.map(\.processIdentifier)) : changed
+                result = inventory.scan(apps, at: date, trusted: allowed, display: display,
+                                        scope: scope, changed: dirty, reusing: previous)
+            } else {
+                result = nil
+            }
             let pollFocus = allowed && inventory.needsFocusPolling
+            let interval = inventory.backgroundInterval
             DispatchQueue.main.async {
                 self.pollFocus = pollFocus
+                if timing.scan { self.backgroundInterval = min(self.backgroundInterval, interval) }
                 if let result, self.displaying, self.paused.isEmpty, scope == self.scope {
-                    if result != self.entries {
-                        self.now = date
-                        self.entries = result
-                    } else {
-                        self.advanceClock(to: date)
-                    }
+                    self.applySnapshot(result, at: date)
                 }
                 self.busy = false
                 if self.refreshing { self.refreshing = false }

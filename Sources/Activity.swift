@@ -41,13 +41,10 @@ struct Activity: Equatable {
         max(0, now.timeIntervalSince(reference))
     }
 
-    // Labels, filters and close cutoffs all use whole minutes. A close cutoff
-    // is strict, so going from exactly one minute to just over it matters too.
-    func crossedMinute(from previous: Date, to now: Date) -> Bool {
-        let before = idle(at: previous) / 60
-        let after = idle(at: now) / 60
-        return before.rounded(.down) != after.rounded(.down)
-            || (min(before, after) >= 1 && before.rounded(.up) != after.rounded(.up))
+    func labelChanged(from previous: Date, to now: Date) -> Bool {
+        let before = idle(at: previous), after = idle(at: now)
+        let unit: TimeInterval = min(before, after) < 86400 ? 60 : 3600
+        return (before / unit).rounded(.down) != (after / unit).rounded(.down)
     }
 
     func label(at now: Date) -> String {
@@ -109,7 +106,7 @@ struct Entry: Identifiable, Equatable {
     let minimized: Bool
     let windowCount: Int?
     let canDismiss: Bool
-    let activity: Activity
+    var activity: Activity
 
     var bundleID: String?
     var exclusion: Exclusion?
@@ -132,6 +129,40 @@ struct Entry: Identifiable, Equatable {
         self.scope == scope && matches(query) && activity.idle(at: now) >= idle.seconds
     }
 
+    // Idle filters are inclusive. Close cutoffs are strict and can change
+    // eligibility even between two identical age labels.
+    func crossesCutoff(from previous: Date, to now: Date, idle: IdleFilter, close: CloseThreshold) -> Bool {
+        let before = activity.idle(at: previous) >= idle.seconds
+        let after = activity.idle(at: now) >= idle.seconds
+        return before != after || (after && close.includes(self, at: previous) != close.includes(self, at: now))
+    }
+
+    // Continuing to type in the newest row can't change its position or
+    // eligibility while it stays younger than the shortest cutoff (one minute).
+    // Fall back to a full list update for ties, new targets or metadata changes.
+    static func continuingUse(from old: [Self], to new: [Self], in scope: Scope, at date: Date) -> Self? {
+        guard old.count == new.count else { return nil }
+        var latestOther = Date.distantPast
+        var previous: Date?
+        var changed: Self?
+        for (before, after) in zip(old, new) {
+            guard before.id == after.id else { return nil }
+            guard before.scope == scope else { continue }
+            if before == after {
+                latestOther = max(latestOther, before.activity.reference)
+                continue
+            }
+            var updated = before
+            updated.activity = after.activity
+            guard changed == nil, updated == after, let used = before.activity.lastUsed,
+                  let next = after.activity.lastUsed, next > used, before.activity.idle(at: date) < 60 else { return nil }
+            previous = used
+            changed = after
+        }
+        guard let previous, previous > latestOther else { return nil }
+        return changed
+    }
+
     static func ordered(_ entries: [Self], oldestFirst: Bool) -> [Self] {
         entries.sorted { a, b in
             if a.activity.reference != b.activity.reference {
@@ -151,17 +182,29 @@ struct Entry: Identifiable, Equatable {
 // panel can advance its clock without re-reading every window's controls.
 struct RefreshSchedule {
     static let settling: TimeInterval = 0.3
+    static let quiet: TimeInterval = 2.5
     static let tolerance = 0.1
+    static let background: TimeInterval = 30
+    static let reconciliation: TimeInterval = 120
     let scan: Bool
     let nextSample: TimeInterval
 
     init(secondsSinceInput age: TimeInterval, sinceScan elapsed: TimeInterval,
-         displaying: Bool, changed: Bool, requested: Bool) {
-        let period: TimeInterval = displaying && (age < 15 || changed) ? 6 : 30
-        scan = requested || elapsed < 0 || elapsed >= period
-        // Leave room for timer tolerance within the three-second freshness limit.
-        let interval: TimeInterval = age < 5 ? 1 : 2.5
-        nextSample = scan ? interval : min(interval, period - elapsed)
+         displaying: Bool, changed: Bool, requested: Bool, continuous: Bool = false,
+         backgroundInterval: TimeInterval = background, sinceFullScan full: TimeInterval = 0) {
+        let remaining: TimeInterval
+        if displaying {
+            let period: TimeInterval = age < 15 || changed ? 6 : Self.background
+            remaining = min(period - elapsed, Self.background - full)
+        } else {
+            let period = changed ? min(Self.background, backgroundInterval) : backgroundInterval
+            remaining = period - elapsed
+        }
+        scan = requested || elapsed < 0 || remaining <= 0
+        // Leave room for tolerance and the extra settling check within the
+        // three-second freshness limit, even during sustained input.
+        let interval: TimeInterval = age >= 5 ? Self.quiet : (continuous ? Self.quiet - Self.settling : 1)
+        nextSample = scan ? interval : min(interval, remaining)
     }
 }
 
